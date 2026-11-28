@@ -21,29 +21,22 @@ import (
 // version is set at build time via -ldflags "-X main.version=...".
 var version string
 
-// runtimeServer holds the TMDB provider the capability servers share. The
-// Runtime service itself (GetManifest, a no-op Configure) is the SDK's, from
-// runtime.ServeManifestWithOptions.
-type runtimeServer struct {
-	provider *provider.Provider
-}
-
 type metadataServer struct {
 	pluginv1.UnimplementedMetadataProviderServer
 	pluginv1.UnimplementedImageResolverServer
 	pluginv1.UnimplementedEpisodeOrdersServer
-	runtime *runtimeServer
+	provider *provider.Provider
 }
 
 //go:embed manifest.json
 var manifestJSON []byte
 
-func (s *runtimeServer) providerForRequest() (*provider.Provider, error) {
+func (s *metadataServer) providerForRequest() (*provider.Provider, error) {
 	return s.provider, nil
 }
 
 func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadataRequest) (*pluginv1.SearchMetadataResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +79,7 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 }
 
 func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetadataRequest) (*pluginv1.GetMetadataResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +97,7 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 }
 
 func (s *metadataServer) GetPersonDetail(ctx context.Context, req *pluginv1.GetPersonDetailRequest) (*pluginv1.GetPersonDetailResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +118,7 @@ func (s *metadataServer) GetPersonDetail(ctx context.Context, req *pluginv1.GetP
 }
 
 func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeasonsRequest) (*pluginv1.GetSeasonsResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +150,7 @@ func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeason
 }
 
 func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpisodesRequest) (*pluginv1.GetEpisodesResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +190,7 @@ func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpiso
 }
 
 func (s *metadataServer) ListEpisodeOrders(ctx context.Context, req *pluginv1.ListEpisodeOrdersRequest) (*pluginv1.ListEpisodeOrdersResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +239,7 @@ func optionalInt32(value *int) *int32 {
 }
 
 func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesRequest) (*pluginv1.GetImagesResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -367,7 +360,7 @@ func resolveOneTMDBPath(p *provider.Provider, barePath, variant string) string {
 }
 
 func (s *metadataServer) ResolveImageURL(ctx context.Context, req *pluginv1.ResolveImageURLRequest) (*pluginv1.ResolveImageURLResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -381,7 +374,7 @@ func (s *metadataServer) ResolveImageURL(ctx context.Context, req *pluginv1.Reso
 }
 
 func (s *metadataServer) ResolveImageURLs(ctx context.Context, req *pluginv1.ResolveImageURLsRequest) (*pluginv1.ResolveImageURLsResponse, error) {
-	p, err := s.runtime.providerForRequest()
+	p, err := s.providerForRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -397,8 +390,7 @@ func (s *metadataServer) ResolveImageURLs(ctx context.Context, req *pluginv1.Res
 }
 
 func main() {
-	rs := &runtimeServer{provider: provider.NewProvider()}
-	ms := &metadataServer{runtime: rs}
+	ms := &metadataServer{provider: provider.NewProvider()}
 	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{
 		MetadataProvider: ms,
 		ImageResolver:    ms,

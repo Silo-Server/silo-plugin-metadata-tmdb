@@ -121,8 +121,7 @@ func TestResolveImageURL(t *testing.T) {
 			client.SetBaseURL(server.URL)
 			p := provider.NewProviderWithClient(client)
 
-			rs := &runtimeServer{provider: p}
-			ms := &metadataServer{runtime: rs}
+			ms := &metadataServer{provider: p}
 
 			resp, err := ms.ResolveImageURL(context.Background(), &pluginv1.ResolveImageURLRequest{
 				Path:    tc.path,
@@ -162,9 +161,7 @@ func TestResolveImageURL_RetriesConfigurationAfterCanceledContext(t *testing.T) 
 	client.SetBaseURL(server.URL)
 
 	ms := &metadataServer{
-		runtime: &runtimeServer{
-			provider: provider.NewProviderWithClient(client),
-		},
+		provider: provider.NewProviderWithClient(client),
 	}
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
@@ -257,9 +254,7 @@ func TestMetadataServerGetMetadata_IncludesReleaseDate(t *testing.T) {
 	client.SetBaseURL(server.URL)
 
 	ms := &metadataServer{
-		runtime: &runtimeServer{
-			provider: provider.NewProviderWithClient(client),
-		},
+		provider: provider.NewProviderWithClient(client),
 	}
 
 	resp, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
@@ -322,9 +317,7 @@ func TestMetadataServerGetMetadata_IncludesVideos(t *testing.T) {
 	client.SetBaseURL(server.URL)
 
 	ms := &metadataServer{
-		runtime: &runtimeServer{
-			provider: provider.NewProviderWithClient(client),
-		},
+		provider: provider.NewProviderWithClient(client),
 	}
 
 	resp, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
@@ -479,9 +472,7 @@ func TestMetadataServerGetPersonDetail_CanonicalizesProfilePath(t *testing.T) {
 	client.SetBaseURL(server.URL)
 
 	ms := &metadataServer{
-		runtime: &runtimeServer{
-			provider: provider.NewProviderWithClient(client),
-		},
+		provider: provider.NewProviderWithClient(client),
 	}
 
 	resp, err := ms.GetPersonDetail(context.Background(), &pluginv1.GetPersonDetailRequest{
@@ -605,9 +596,7 @@ func TestMetadataServer_SendsTMDBVotesForMoviesAndSeriesOnly(t *testing.T) {
 	client.SetBaseURL(server.URL)
 
 	ms := &metadataServer{
-		runtime: &runtimeServer{
-			provider: provider.NewProviderWithClient(client),
-		},
+		provider: provider.NewProviderWithClient(client),
 	}
 
 	tests := []struct {
@@ -690,7 +679,7 @@ func TestMetadataServerEpisodeOrders(t *testing.T) {
 	t.Cleanup(server.Close)
 	client := provider.NewClient(1000)
 	client.SetBaseURL(server.URL)
-	ms := &metadataServer{runtime: &runtimeServer{provider: provider.NewProviderWithClient(client)}}
+	ms := &metadataServer{provider: provider.NewProviderWithClient(client)}
 	ctx := context.Background()
 
 	list, err := ms.ListEpisodeOrders(ctx, &pluginv1.ListEpisodeOrdersRequest{SeriesProviderId: "1399"})
