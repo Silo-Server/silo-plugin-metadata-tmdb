@@ -623,7 +623,10 @@ func (c *Client) GetMovie(ctx context.Context, id int, lang string) (*MovieDetai
 			if err != nil {
 				return nil, 0, err
 			}
-			if (movie.Success != nil && !*movie.Success) || movie.ID <= 0 || movie.ID != id {
+			if strings.TrimSpace(movie.Title) == "" {
+				movie.Title = movie.OriginalTitle
+			}
+			if (movie.Success != nil && !*movie.Success) || movie.ID <= 0 || movie.ID != id || strings.TrimSpace(movie.Title) == "" {
 				return nil, 0, fmt.Errorf("tmdb: invalid movie detail response for %d", id)
 			}
 			return &movie.MovieDetail, size, nil
@@ -653,7 +656,10 @@ func (c *Client) GetTV(ctx context.Context, id int, lang string) (*TVDetail, err
 			if err != nil {
 				return nil, 0, err
 			}
-			if (tv.Success != nil && !*tv.Success) || tv.ID <= 0 || tv.ID != id {
+			if strings.TrimSpace(tv.Name) == "" {
+				tv.Name = tv.OriginalName
+			}
+			if (tv.Success != nil && !*tv.Success) || tv.ID <= 0 || tv.ID != id || strings.TrimSpace(tv.Name) == "" {
 				return nil, 0, fmt.Errorf("tmdb: invalid series detail response for %d", id)
 			}
 			return &tv.TVDetail, size, nil
@@ -704,12 +710,10 @@ func (c *Client) GetSeason(ctx context.Context, tvID, seasonNumber int, lang str
 			if err != nil {
 				return nil, 0, err
 			}
-			if (season.Success != nil && !*season.Success) || (season.ID <= 0 && season.Episodes == nil) || (season.Number != nil && *season.Number != seasonNumber) {
+			if (season.Success != nil && !*season.Success) || season.ID <= 0 || season.Number == nil || *season.Number != seasonNumber || season.Episodes == nil {
 				return nil, 0, fmt.Errorf("tmdb: invalid season detail response for %d", seasonNumber)
 			}
-			if season.Number != nil {
-				season.SeasonNumber = *season.Number
-			}
+			season.SeasonNumber = *season.Number
 			return &season.SeasonDetail, size, nil
 		}
 	})

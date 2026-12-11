@@ -95,7 +95,7 @@ func TestNewHTTPClientFromPreservesCustomRoundTripper(t *testing.T) {
 
 func TestInvalidMovieDetailDoesNotSurviveRecovery(t *testing.T) {
 	t.Parallel()
-	for _, body := range []string{`{}`, `{"id":102}`, `{"success":false,"id":101}`} {
+	for _, body := range []string{`{}`, `{"id":101}`, `{"id":102,"title":"Other"}`, `{"success":false,"id":101,"title":"Other"}`} {
 		t.Run(body, func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,6 +114,26 @@ func TestInvalidMovieDetailDoesNotSurviveRecovery(t *testing.T) {
 				t.Fatalf("retry got %+v, %v", movie, err)
 			}
 		})
+	}
+}
+
+func TestSeasonZeroRequiresExplicitCoordinates(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"id":301,"episodes":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":301,"season_number":0,"episodes":[]}`))
+	}))
+	defer server.Close()
+	c := newKeyedTestClient(server.URL)
+	if _, err := c.GetSeason(t.Context(), 77, 0, "en"); err == nil {
+		t.Fatal("missing season number accepted as specials")
+	}
+	if _, err := c.GetSeason(t.Context(), 77, 0, "en"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -142,7 +162,7 @@ func TestClientCachesMovieTVAndSeasonResponses(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(TVDetail{ID: 202, Name: "Test Show"})
 		case "/tv/202/season/1":
 			seasonCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(SeasonDetail{ID: 303, SeasonNumber: 1, Name: "Season 1"})
+			_ = json.NewEncoder(w).Encode(SeasonDetail{ID: 303, SeasonNumber: 1, Name: "Season 1", Episodes: []EpisodeDetail{}})
 		default:
 			http.NotFound(w, r)
 		}
