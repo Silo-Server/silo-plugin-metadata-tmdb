@@ -18,17 +18,21 @@ import (
 )
 
 const (
-	defaultBaseURL        = "https://api.themoviedb.org/3"
-	defaultAPIKey         = "9c18082d4985d4a204bc88af823a6353"
-	maxRetries            = 3
-	maxResponseBody       = 16 << 20 // 16 MiB, room for a season of thousands of episodes
-	maxErrorBody          = 1 << 20  // 1 MiB
-	responseCacheTTL      = 5 * time.Minute
-	movieCacheMaxEntries  = 2048
-	tvCacheMaxEntries     = 512
-	seasonCacheMaxEntries = 512
-	httpMaxIdleConns      = 128
-	httpMaxIdlePerHost    = 64
+	defaultBaseURL           = "https://api.themoviedb.org/3"
+	defaultAPIKey            = "9c18082d4985d4a204bc88af823a6353"
+	maxRetries               = 3
+	maxResponseBody          = 16 << 20 // 16 MiB, room for a season of thousands of episodes
+	maxErrorBody             = 1 << 20  // 1 MiB
+	responseCacheTTL         = 5 * time.Minute
+	movieCacheMaxEntries     = 2048
+	movieCacheMaxBytes       = 32 << 20 // 32 MiB
+	tvCacheMaxEntries        = 512
+	tvCacheMaxBytes          = 16 << 20 // 16 MiB
+	seasonCacheMaxEntries    = 512
+	seasonCacheMaxBytes      = 16 << 20 // 16 MiB
+	seasonCacheMaxEntryBytes = 2 << 20  // 2 MiB; skip caching giant seasons
+	httpMaxIdleConns         = 128
+	httpMaxIdlePerHost       = 64
 )
 
 // errResponseTooLarge reports a successful response larger than
@@ -40,6 +44,7 @@ var errResponseTooLarge = errors.New("tmdb: response too large")
 type Client struct {
 	httpClient  *http.Client
 	apiKey      string
+	baseURLMu   sync.RWMutex // guards baseURL and serializes SetBaseURL with cache registration
 	baseURL     string
 	imageBase   atomic.Pointer[string] // cached from /configuration
 	limiter     *rate.Limiter
@@ -66,9 +71,17 @@ type seasonCacheKey struct {
 }
 
 func newHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = httpMaxIdleConns
-	transport.MaxIdleConnsPerHost = httpMaxIdlePerHost
+	return newHTTPClientFrom(http.DefaultTransport)
+}
+
+func newHTTPClientFrom(base http.RoundTripper) *http.Client {
+	transport := base
+	if tr, ok := base.(*http.Transport); ok && tr != nil {
+		cloned := tr.Clone()
+		cloned.MaxIdleConns = httpMaxIdleConns
+		cloned.MaxIdleConnsPerHost = httpMaxIdlePerHost
+		transport = cloned
+	}
 	return &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: transport,
@@ -78,23 +91,33 @@ func newHTTPClient() *http.Client {
 // NewClient creates a TMDB API client with the given rate limit (requests per
 // second). It uses the built-in project API key.
 func NewClient(rateLimit int) *Client {
-	return &Client{
-		httpClient:  newHTTPClient(),
-		apiKey:      defaultAPIKey,
-		baseURL:     defaultBaseURL,
-		limiter:     rate.NewLimiter(rate.Limit(rateLimit), rateLimit),
-		movieCache:  newResponseCache[movieCacheKey, *MovieDetail](responseCacheTTL, movieCacheMaxEntries),
-		tvCache:     newResponseCache[tvCacheKey, *TVDetail](responseCacheTTL, tvCacheMaxEntries),
-		seasonCache: newResponseCache[seasonCacheKey, *SeasonDetail](responseCacheTTL, seasonCacheMaxEntries),
+	c := &Client{
+		httpClient: newHTTPClient(),
+		apiKey:     defaultAPIKey,
+		baseURL:    defaultBaseURL,
+		limiter:    rate.NewLimiter(rate.Limit(rateLimit), rateLimit),
 	}
+	c.movieCache = newResponseCache[movieCacheKey, *MovieDetail](responseCacheTTL, movieCacheMaxEntries, movieCacheMaxBytes, 0, &c.baseURLMu)
+	c.tvCache = newResponseCache[tvCacheKey, *TVDetail](responseCacheTTL, tvCacheMaxEntries, tvCacheMaxBytes, 0, &c.baseURLMu)
+	c.seasonCache = newResponseCache[seasonCacheKey, *SeasonDetail](responseCacheTTL, seasonCacheMaxEntries, seasonCacheMaxBytes, seasonCacheMaxEntryBytes, &c.baseURLMu)
+	return c
 }
 
 // SetBaseURL overrides the API base URL. Used for testing.
 func (c *Client) SetBaseURL(url string) {
+	c.baseURLMu.Lock()
+	defer c.baseURLMu.Unlock()
 	c.baseURL = url
 	c.movieCache.clear()
 	c.tvCache.clear()
 	c.seasonCache.clear()
+}
+
+func (c *Client) currentBaseURL() string {
+	c.baseURLMu.RLock()
+	baseURL := c.baseURL
+	c.baseURLMu.RUnlock()
+	return baseURL
 }
 
 // ImageURL builds a full image URL from a TMDB file_path and size.
@@ -143,8 +166,41 @@ func (c *Client) loadConfiguration(ctx context.Context) error {
 // doGet executes a GET request against the TMDB API with rate limiting,
 // exponential backoff on 5xx/429, and JSON decoding into dest.
 func (c *Client) doGet(ctx context.Context, path string, dest any) error {
-	if err := c.limiter.Wait(ctx); err != nil {
+	_, err := c.doGetWithOptions(ctx, c.currentBaseURL(), nil, path, dest)
+	return err
+}
+
+func (c *Client) waitRateLimit(ctx context.Context, waitDeadline func() (time.Time, bool)) error {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if waitDeadline == nil {
+		return c.limiter.Wait(ctx)
+	}
+	usedDeadline, hasDeadline := waitDeadline()
+	if !hasDeadline {
+		return c.limiter.Wait(ctx)
+	}
+	waitCtx, cancel := context.WithDeadline(ctx, usedDeadline)
+	defer cancel()
+	if err := c.limiter.Wait(waitCtx); err != nil {
+		if ctx.Err() == nil {
+			return &waitDeadlineError{deadline: usedDeadline, err: err}
+		}
+		return err
+	}
+	return nil
+}
+
+func (c *Client) doGetWithOptions(
+	ctx context.Context,
+	baseURL string,
+	waitDeadline func() (time.Time, bool),
+	path string,
+	dest any,
+) (int, error) {
+	if err := c.waitRateLimit(ctx, waitDeadline); err != nil {
+		return 0, err
 	}
 
 	// Append api_key query parameter for TMDB v3 authentication.
@@ -152,18 +208,18 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
-	reqURL := c.baseURL + path + sep + "api_key=" + url.QueryEscape(c.apiKey)
+	reqURL := baseURL + path + sep + "api_key=" + url.QueryEscape(c.apiKey)
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			return fmt.Errorf("tmdb: create request: %w", redactURLError(err, c.apiKey))
+			return 0, fmt.Errorf("tmdb: create request: %w", redactURLError(err, c.apiKey))
 		}
 		req.Header.Set("Accept", "application/json")
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return fmt.Errorf("tmdb: request failed: %w", redactURLError(err, c.apiKey))
+			return 0, fmt.Errorf("tmdb: request failed: %w", redactURLError(err, c.apiKey))
 		}
 
 		// 429 Too Many Requests — respect Retry-After header.
@@ -174,11 +230,11 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 				select {
 				case <-time.After(backoff):
 				case <-ctx.Done():
-					return ctx.Err()
+					return 0, ctx.Err()
 				}
 				continue
 			}
-			return fmt.Errorf("tmdb: rate limited after %d retries", maxRetries)
+			return 0, fmt.Errorf("tmdb: rate limited after %d retries", maxRetries)
 		}
 
 		// 5xx — retry with exponential backoff.
@@ -189,11 +245,11 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 				select {
 				case <-time.After(backoff):
 				case <-ctx.Done():
-					return ctx.Err()
+					return 0, ctx.Err()
 				}
 				continue
 			}
-			return fmt.Errorf("tmdb: server error %d after %d retries", resp.StatusCode, maxRetries)
+			return 0, fmt.Errorf("tmdb: server error %d after %d retries", resp.StatusCode, maxRetries)
 		}
 
 		// 4xx — client error, no retry.
@@ -202,9 +258,9 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 			resp.Body.Close()
 			var apiErr apiError
 			if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.StatusMessage != "" {
-				return fmt.Errorf("tmdb: HTTP %d: %s", resp.StatusCode, apiErr.StatusMessage)
+				return 0, fmt.Errorf("tmdb: HTTP %d: %s", resp.StatusCode, apiErr.StatusMessage)
 			}
-			return fmt.Errorf("tmdb: HTTP %d", resp.StatusCode)
+			return 0, fmt.Errorf("tmdb: HTTP %d", resp.StatusCode)
 		}
 
 		// 2xx — decode response.
@@ -213,17 +269,17 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return fmt.Errorf("tmdb: read response: %w", readErr)
+			return 0, fmt.Errorf("tmdb: read response: %w", readErr)
 		}
 		if len(body) > maxResponseBody {
-			return fmt.Errorf("%w: over %d MiB", errResponseTooLarge, maxResponseBody>>20)
+			return 0, fmt.Errorf("%w: over %d MiB", errResponseTooLarge, maxResponseBody>>20)
 		}
 		if err := json.Unmarshal(body, dest); err != nil {
-			return fmt.Errorf("tmdb: decode response: %w", err)
+			return 0, fmt.Errorf("tmdb: decode response: %w", err)
 		}
-		return nil
+		return len(body), nil
 	}
-	return fmt.Errorf("tmdb: max retries exceeded")
+	return 0, fmt.Errorf("tmdb: max retries exceeded")
 }
 
 // redactURLError returns err with the api_key value masked and the fragment
@@ -554,15 +610,23 @@ func (c *Client) FindByExternalID(ctx context.Context, externalID, source string
 // the request language by default.
 func (c *Client) GetMovie(ctx context.Context, id int, lang string) (*MovieDetail, error) {
 	key := movieCacheKey{id: id, lang: lang}
-	return c.movieCache.getOrFetch(ctx, key, func(fetchCtx context.Context) (*MovieDetail, error) {
-		path := fmt.Sprintf("/movie/%d?append_to_response=credits,external_ids,images,keywords,release_dates,alternative_titles,videos&language=%s&include_image_language=%s&include_video_language=%s,en,null",
-			id, url.QueryEscape(lang), url.QueryEscape(tmdbImageLanguages(lang)), url.QueryEscape(lang))
-		var movie MovieDetail
-		if err := c.doGet(fetchCtx, path, &movie); err != nil {
-			return nil, err
+	path := fmt.Sprintf("/movie/%d?append_to_response=credits,external_ids,images,keywords,release_dates,alternative_titles,videos&language=%s&include_image_language=%s&include_video_language=%s,en,null",
+		id, url.QueryEscape(lang), url.QueryEscape(tmdbImageLanguages(lang)), url.QueryEscape(lang))
+	movie, err := c.movieCache.getOrFetch(ctx, key, func() cacheFetchFunc[*MovieDetail] {
+		baseURL := c.baseURL
+		return func(fetchCtx context.Context, waitDeadline func() (time.Time, bool)) (*MovieDetail, int, error) {
+			var movie MovieDetail
+			size, err := c.doGetWithOptions(fetchCtx, baseURL, waitDeadline, path, &movie)
+			if err != nil {
+				return nil, 0, err
+			}
+			return &movie, size, nil
 		}
-		return &movie, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return movie.clone(), nil
 }
 
 // GetTV fetches full TV show details with credits, external IDs, images,
@@ -570,15 +634,23 @@ func (c *Client) GetMovie(ctx context.Context, id int, lang string) (*MovieDetai
 // language fallback as GetMovie.
 func (c *Client) GetTV(ctx context.Context, id int, lang string) (*TVDetail, error) {
 	key := tvCacheKey{id: id, lang: lang}
-	return c.tvCache.getOrFetch(ctx, key, func(fetchCtx context.Context) (*TVDetail, error) {
-		path := fmt.Sprintf("/tv/%d?append_to_response=credits,external_ids,images,keywords,content_ratings,alternative_titles,videos&language=%s&include_image_language=%s&include_video_language=%s,en,null",
-			id, url.QueryEscape(lang), url.QueryEscape(tmdbImageLanguages(lang)), url.QueryEscape(lang))
-		var tv TVDetail
-		if err := c.doGet(fetchCtx, path, &tv); err != nil {
-			return nil, err
+	path := fmt.Sprintf("/tv/%d?append_to_response=credits,external_ids,images,keywords,content_ratings,alternative_titles,videos&language=%s&include_image_language=%s&include_video_language=%s,en,null",
+		id, url.QueryEscape(lang), url.QueryEscape(tmdbImageLanguages(lang)), url.QueryEscape(lang))
+	tv, err := c.tvCache.getOrFetch(ctx, key, func() cacheFetchFunc[*TVDetail] {
+		baseURL := c.baseURL
+		return func(fetchCtx context.Context, waitDeadline func() (time.Time, bool)) (*TVDetail, int, error) {
+			var tv TVDetail
+			size, err := c.doGetWithOptions(fetchCtx, baseURL, waitDeadline, path, &tv)
+			if err != nil {
+				return nil, 0, err
+			}
+			return &tv, size, nil
 		}
-		return &tv, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return tv.clone(), nil
 }
 
 // GetTVSeasonImages fetches every image attached to one exact TV season.
@@ -607,12 +679,20 @@ func (c *Client) GetPerson(ctx context.Context, id int, lang string) (*PersonDet
 // GetSeason fetches a TV season with all episodes inline.
 func (c *Client) GetSeason(ctx context.Context, tvID, seasonNumber int, lang string) (*SeasonDetail, error) {
 	key := seasonCacheKey{tvID: tvID, seasonNumber: seasonNumber, lang: lang}
-	return c.seasonCache.getOrFetch(ctx, key, func(fetchCtx context.Context) (*SeasonDetail, error) {
-		path := fmt.Sprintf("/tv/%d/season/%d?language=%s", tvID, seasonNumber, url.QueryEscape(lang))
-		var season SeasonDetail
-		if err := c.doGet(fetchCtx, path, &season); err != nil {
-			return nil, err
+	path := fmt.Sprintf("/tv/%d/season/%d?language=%s", tvID, seasonNumber, url.QueryEscape(lang))
+	season, err := c.seasonCache.getOrFetch(ctx, key, func() cacheFetchFunc[*SeasonDetail] {
+		baseURL := c.baseURL
+		return func(fetchCtx context.Context, waitDeadline func() (time.Time, bool)) (*SeasonDetail, int, error) {
+			var season SeasonDetail
+			size, err := c.doGetWithOptions(fetchCtx, baseURL, waitDeadline, path, &season)
+			if err != nil {
+				return nil, 0, err
+			}
+			return &season, size, nil
 		}
-		return &season, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return season.clone(), nil
 }

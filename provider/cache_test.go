@@ -12,7 +12,37 @@ import (
 	"time"
 
 	"github.com/Silo-Server/silo-plugin-tmdb/metadata"
+	"golang.org/x/time/rate"
 )
+
+const testWaitTimeout = 5 * time.Second
+
+func waitSignal(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(testWaitTimeout):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func waitUntil(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(testWaitTimeout)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestNewClientConfiguresIdleConnectionPool(t *testing.T) {
 	t.Parallel()
@@ -33,14 +63,45 @@ func TestNewClientConfiguresIdleConnectionPool(t *testing.T) {
 	}
 }
 
+func TestNewHTTPClientFromPreservesCustomRoundTripper(t *testing.T) {
+	t.Parallel()
+
+	called := false
+	custom := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		called = true
+		return nil, errors.New("custom transport")
+	})
+
+	httpClient := newHTTPClientFrom(custom)
+	if httpClient.Timeout != 30*time.Second {
+		t.Fatalf("Timeout = %v, want 30s", httpClient.Timeout)
+	}
+	if httpClient.Transport == nil {
+		t.Fatal("Transport = nil, want custom RoundTripper")
+	}
+	_, _ = httpClient.Transport.RoundTrip(&http.Request{})
+	if !called {
+		t.Fatal("custom RoundTripper was not preserved")
+	}
+
+	nilClient := newHTTPClientFrom(nil)
+	if nilClient.Timeout != 30*time.Second {
+		t.Fatalf("nil-base Timeout = %v, want 30s", nilClient.Timeout)
+	}
+	if nilClient.Transport != nil {
+		t.Fatalf("nil-base Transport = %T, want nil", nilClient.Transport)
+	}
+}
+
 func TestClientCachesMovieTVAndSeasonResponses(t *testing.T) {
 	t.Parallel()
 
 	var (
-		movieCalls  atomic.Int32
-		tvCalls     atomic.Int32
-		seasonCalls atomic.Int32
-		failNext    atomic.Bool
+		movieCalls   atomic.Int32
+		tvCalls      atomic.Int32
+		seasonCalls  atomic.Int32
+		server2Calls atomic.Int32
+		failNext     atomic.Bool
 	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if failNext.Swap(false) {
@@ -63,6 +124,18 @@ func TestClientCachesMovieTVAndSeasonResponses(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/tv/202":
+			server2Calls.Add(1)
+			_ = json.NewEncoder(w).Encode(TVDetail{ID: 202, Name: "Second Server Show"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server2.Close()
 
 	client := newKeyedTestClient(server.URL)
 	var nowMu sync.Mutex
@@ -125,13 +198,33 @@ func TestClientCachesMovieTVAndSeasonResponses(t *testing.T) {
 		t.Fatalf("movieCalls after TTL = %d, want 3", movieCalls.Load())
 	}
 
-	// SetBaseURL clears cached entries.
-	client.SetBaseURL(server.URL)
+	// Warm TV while fresh, then verify SetBaseURL invalidates the fresh entry
+	// and serves from the new upstream.
+	tvFresh, err := client.GetTV(context.Background(), 202, "en-US")
+	if err != nil {
+		t.Fatalf("GetTV warm before SetBaseURL: %v", err)
+	}
+	if tvFresh.Name != "Test Show" || tvCalls.Load() != 2 {
+		t.Fatalf("warm GetTV = %q (calls=%d), want Test Show (calls=2)", tvFresh.Name, tvCalls.Load())
+	}
+	// Confirm the entry is cached before switching base URL.
 	if _, err := client.GetTV(context.Background(), 202, "en-US"); err != nil {
-		t.Fatalf("GetTV after SetBaseURL: %v", err)
+		t.Fatalf("GetTV cached hit: %v", err)
 	}
 	if tvCalls.Load() != 2 {
-		t.Fatalf("tvCalls after SetBaseURL = %d, want 2", tvCalls.Load())
+		t.Fatalf("tvCalls before SetBaseURL = %d, want 2", tvCalls.Load())
+	}
+
+	client.SetBaseURL(server2.URL)
+	tvAfterSwitch, err := client.GetTV(context.Background(), 202, "en-US")
+	if err != nil {
+		t.Fatalf("GetTV after SetBaseURL: %v", err)
+	}
+	if tvAfterSwitch.Name != "Second Server Show" {
+		t.Fatalf("GetTV after SetBaseURL = %q, want %q", tvAfterSwitch.Name, "Second Server Show")
+	}
+	if server2Calls.Load() != 1 || tvCalls.Load() != 2 {
+		t.Fatalf("server2Calls=%d tvCalls=%d, want 1, 2", server2Calls.Load(), tvCalls.Load())
 	}
 }
 
@@ -140,11 +233,14 @@ func TestResponseCacheCoalescesInflightAndHandlesCancellation(t *testing.T) {
 
 	t.Run("concurrent callers share one fetch", func(t *testing.T) {
 		t.Parallel()
-		cache := newResponseCache[string, int](5*time.Minute, 16)
+		cache := newResponseCache[string, int](5*time.Minute, 16, 0, 0, nil)
 		started := make(chan struct{})
 		release := make(chan struct{})
-		var calls atomic.Int32
+		var releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unlock)
 
+		var calls atomic.Int32
 		const callers = 8
 		var wg sync.WaitGroup
 		errs := make(chan error, callers)
@@ -152,12 +248,14 @@ func TestResponseCacheCoalescesInflightAndHandlesCancellation(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				v, err := cache.getOrFetch(context.Background(), "k", func(context.Context) (int, error) {
-					if calls.Add(1) == 1 {
-						close(started)
+				v, err := cache.getOrFetch(context.Background(), "k", func() cacheFetchFunc[int] {
+					return func(context.Context, func() (time.Time, bool)) (int, int, error) {
+						if calls.Add(1) == 1 {
+							close(started)
+						}
+						<-release
+						return 42, 8, nil
 					}
-					<-release
-					return 42, nil
 				})
 				if err != nil {
 					errs <- err
@@ -167,22 +265,14 @@ func TestResponseCacheCoalescesInflightAndHandlesCancellation(t *testing.T) {
 			}()
 		}
 
-		<-started
-		// Wait until every caller has joined the inflight call.
-		for {
+		waitSignal(t, started, "first fetch to start")
+		waitUntil(t, "all callers to join inflight fetch", func() bool {
 			cache.mu.Lock()
+			defer cache.mu.Unlock()
 			c := cache.inflight["k"]
-			w := 0
-			if c != nil {
-				w = c.waiters
-			}
-			cache.mu.Unlock()
-			if w == callers {
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
-		close(release)
+			return c != nil && len(c.waiters) == callers
+		})
+		unlock()
 		wg.Wait()
 		close(errs)
 		for err := range errs {
@@ -195,9 +285,12 @@ func TestResponseCacheCoalescesInflightAndHandlesCancellation(t *testing.T) {
 
 	t.Run("canceling one waiter leaves shared fetch running for another", func(t *testing.T) {
 		t.Parallel()
-		cache := newResponseCache[string, string](5*time.Minute, 16)
+		cache := newResponseCache[string, string](5*time.Minute, 16, 0, 0, nil)
 		started := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unlock)
 		var calls atomic.Int32
 
 		ctxA, cancelA := context.WithCancel(context.Background())
@@ -205,53 +298,60 @@ func TestResponseCacheCoalescesInflightAndHandlesCancellation(t *testing.T) {
 
 		errA := make(chan error, 1)
 		go func() {
-			_, err := cache.getOrFetch(ctxA, "shared", func(fetchCtx context.Context) (string, error) {
-				calls.Add(1)
-				close(started)
-				select {
-				case <-release:
-					return "ok", nil
-				case <-fetchCtx.Done():
-					return "", fetchCtx.Err()
+			_, err := cache.getOrFetch(ctxA, "shared", func() cacheFetchFunc[string] {
+				return func(fetchCtx context.Context, _ func() (time.Time, bool)) (string, int, error) {
+					calls.Add(1)
+					close(started)
+					select {
+					case <-release:
+						return "ok", 2, nil
+					case <-fetchCtx.Done():
+						return "", 0, fetchCtx.Err()
+					}
 				}
 			})
 			errA <- err
 		}()
 
-		<-started
+		waitSignal(t, started, "shared fetch to start")
 		resB := make(chan string, 1)
 		errB := make(chan error, 1)
 		go func() {
-			v, err := cache.getOrFetch(context.Background(), "shared", func(context.Context) (string, error) {
-				calls.Add(1)
-				return "unexpected", nil
+			v, err := cache.getOrFetch(context.Background(), "shared", func() cacheFetchFunc[string] {
+				return func(context.Context, func() (time.Time, bool)) (string, int, error) {
+					calls.Add(1)
+					return "unexpected", 10, nil
+				}
 			})
 			resB <- v
 			errB <- err
 		}()
 
-		for {
+		waitUntil(t, "second caller to join inflight fetch", func() bool {
 			cache.mu.Lock()
+			defer cache.mu.Unlock()
 			c := cache.inflight["shared"]
-			w := 0
-			if c != nil {
-				w = c.waiters
-			}
-			cache.mu.Unlock()
-			if w == 2 {
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
+			return c != nil && len(c.waiters) == 2
+		})
 
 		cancelA()
-		if err := <-errA; !errors.Is(err, context.Canceled) {
-			t.Fatalf("caller A error = %v, want context.Canceled", err)
+		select {
+		case err := <-errA:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller A error = %v, want context.Canceled", err)
+			}
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for caller A cancellation")
 		}
 
-		close(release)
-		if err := <-errB; err != nil {
-			t.Fatalf("caller B error = %v, want nil", err)
+		unlock()
+		select {
+		case err := <-errB:
+			if err != nil {
+				t.Fatalf("caller B error = %v, want nil", err)
+			}
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for caller B completion")
 		}
 		if got := <-resB; got != "ok" {
 			t.Fatalf("caller B value = %q, want ok", got)
@@ -263,40 +363,120 @@ func TestResponseCacheCoalescesInflightAndHandlesCancellation(t *testing.T) {
 
 	t.Run("canceling sole waiter cancels upstream fetch", func(t *testing.T) {
 		t.Parallel()
-		cache := newResponseCache[string, string](5*time.Minute, 16)
+		cache := newResponseCache[string, string](5*time.Minute, 16, 0, 0, nil)
 		started := make(chan struct{})
 		fetchCanceled := make(chan struct{})
 
 		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
 		done := make(chan error, 1)
 		go func() {
-			_, err := cache.getOrFetch(ctx, "sole", func(fetchCtx context.Context) (string, error) {
-				close(started)
-				<-fetchCtx.Done()
-				close(fetchCanceled)
-				return "", fetchCtx.Err()
+			_, err := cache.getOrFetch(ctx, "sole", func() cacheFetchFunc[string] {
+				return func(fetchCtx context.Context, _ func() (time.Time, bool)) (string, int, error) {
+					close(started)
+					<-fetchCtx.Done()
+					close(fetchCanceled)
+					return "", 0, fetchCtx.Err()
+				}
 			})
 			done <- err
 		}()
 
-		<-started
+		waitSignal(t, started, "sole fetch to start")
 		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("caller error = %v, want context.Canceled", err)
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller error = %v, want context.Canceled", err)
+			}
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for sole waiter return")
 		}
-		<-fetchCanceled
+		waitSignal(t, fetchCanceled, "upstream fetch cancellation")
+	})
+
+	t.Run("abandoned fetch cannot overwrite newer cached response", func(t *testing.T) {
+		t.Parallel()
+		cache := newResponseCache[string, string](5*time.Minute, 16, 0, 0, nil)
+		firstStarted := make(chan struct{})
+		firstFinish := make(chan struct{})
+		firstDone := make(chan struct{})
+		var finishOnce sync.Once
+		allowFirstFinish := func() { finishOnce.Do(func() { close(firstFinish) }) }
+		t.Cleanup(allowFirstFinish)
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1 := make(chan error, 1)
+		go func() {
+			_, err := cache.getOrFetch(ctx1, "k", func() cacheFetchFunc[string] {
+				return func(context.Context, func() (time.Time, bool)) (string, int, error) {
+					close(firstStarted)
+					<-firstFinish
+					defer close(firstDone)
+					// Simulate decoding completing despite context cancellation.
+					return "stale", 5, nil
+				}
+			})
+			err1 <- err
+		}()
+
+		waitSignal(t, firstStarted, "first fetch to start")
+		cache.mu.Lock()
+		call1 := cache.inflight["k"]
+		cache.mu.Unlock()
+		if call1 == nil {
+			t.Fatal("expected first call in inflight map")
+		}
+		cancel1()
+		select {
+		case err := <-err1:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("first caller error = %v, want context.Canceled", err)
+			}
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for first caller cancel")
+		}
+
+		// Replacement fetch completes and populates the cache.
+		gotFresh, err := cache.getOrFetch(context.Background(), "k", func() cacheFetchFunc[string] {
+			return func(context.Context, func() (time.Time, bool)) (string, int, error) {
+				return "fresh", 5, nil
+			}
+		})
+		if err != nil || gotFresh != "fresh" {
+			t.Fatalf("replacement fetch = (%q, %v), want (fresh, nil)", gotFresh, err)
+		}
+
+		// Now let the abandoned first worker return successfully; wait for
+		// call1.done (closed after the store check) and verify "fresh" remains.
+		allowFirstFinish()
+		waitSignal(t, firstDone, "abandoned worker to return")
+		waitSignal(t, call1.done, "abandoned worker to finish completion path")
+
+		gotAfter, err := cache.getOrFetch(context.Background(), "k", func() cacheFetchFunc[string] {
+			return func(context.Context, func() (time.Time, bool)) (string, int, error) {
+				return "unexpected", 10, nil
+			}
+		})
+		if err != nil || gotAfter != "fresh" {
+			t.Fatalf("cached value after abandoned fetch = (%q, %v), want (fresh, nil)", gotAfter, err)
+		}
 	})
 
 	t.Run("evicts oldest entry when cap is reached", func(t *testing.T) {
 		t.Parallel()
-		cache := newResponseCache[int, int](5*time.Minute, 2)
+		cache := newResponseCache[int, int](5*time.Minute, 2, 0, 0, nil)
+		t.Cleanup(cache.clear)
 		now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 		cache.now = func() time.Time { return now }
 
 		for i := 1; i <= 3; i++ {
 			now = now.Add(time.Second)
-			if _, err := cache.getOrFetch(context.Background(), i, func(context.Context) (int, error) {
-				return i * 10, nil
+			val := i * 10
+			if _, err := cache.getOrFetch(context.Background(), i, func() cacheFetchFunc[int] {
+				return func(context.Context, func() (time.Time, bool)) (int, int, error) {
+					return val, 8, nil
+				}
 			}); err != nil {
 				t.Fatalf("fetch %d: %v", i, err)
 			}
@@ -310,6 +490,359 @@ func TestResponseCacheCoalescesInflightAndHandlesCancellation(t *testing.T) {
 			t.Fatal("expected oldest entry 1 to be evicted")
 		}
 	})
+}
+
+func TestResponseCacheBoundsBytesAndActivelyExpires(t *testing.T) {
+	t.Parallel()
+
+	t.Run("byte cap evicts oldest and skips oversized entries", func(t *testing.T) {
+		t.Parallel()
+		cache := newResponseCache[string, string](5*time.Minute, 16, 100, 60, nil)
+		t.Cleanup(cache.clear)
+		now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+		cache.now = func() time.Time { return now }
+
+		put := func(key, val string, size int) {
+			t.Helper()
+			now = now.Add(time.Second)
+			got, err := cache.getOrFetch(context.Background(), key, func() cacheFetchFunc[string] {
+				return func(context.Context, func() (time.Time, bool)) (string, int, error) {
+					return val, size, nil
+				}
+			})
+			if err != nil || got != val {
+				t.Fatalf("getOrFetch(%q) = (%q, %v), want (%q, nil)", key, got, err, val)
+			}
+		}
+
+		put("a", "va", 40)
+		put("b", "vb", 40)
+		// Oversized entry (> maxEntryBytes=60) is returned to caller without
+		// storing or evicting existing entries.
+		put("huge", "vhuge", 75)
+
+		cache.mu.Lock()
+		if len(cache.entries) != 2 || cache.totalBytes != 80 {
+			cache.mu.Unlock()
+			t.Fatalf("after huge: len=%d totalBytes=%d, want 2, 80", len(cache.entries), cache.totalBytes)
+		}
+		if _, exists := cache.entries["huge"]; exists {
+			cache.mu.Unlock()
+			t.Fatal("oversized entry should not be cached")
+		}
+		cache.mu.Unlock()
+
+		// Storing a 50-byte entry requires evicting oldest ("a", 40 bytes) so
+		// total stays <= 100 (40 + 50 = 90).
+		put("c", "vc", 50)
+
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if len(cache.entries) != 2 || cache.totalBytes != 90 {
+			t.Fatalf("after c: len=%d totalBytes=%d, want 2, 90", len(cache.entries), cache.totalBytes)
+		}
+		if _, exists := cache.entries["a"]; exists {
+			t.Fatal("expected oldest entry a to be evicted for byte cap")
+		}
+		if _, exists := cache.entries["b"]; !exists {
+			t.Fatal("expected entry b to remain")
+		}
+		if _, exists := cache.entries["c"]; !exists {
+			t.Fatal("expected entry c to be cached")
+		}
+	})
+
+	t.Run("expired entries are actively removed without new traffic", func(t *testing.T) {
+		t.Parallel()
+		cache := newResponseCache[string, string](20*time.Millisecond, 16, 1024, 0, nil)
+		t.Cleanup(cache.clear)
+
+		if _, err := cache.getOrFetch(context.Background(), "ephemeral", func() cacheFetchFunc[string] {
+			return func(context.Context, func() (time.Time, bool)) (string, int, error) {
+				return "payload", 128, nil
+			}
+		}); err != nil {
+			t.Fatalf("getOrFetch: %v", err)
+		}
+
+		waitUntil(t, "expired entry to be actively pruned", func() bool {
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			return len(cache.entries) == 0 && cache.totalBytes == 0 && cache.cleanupTimer == nil
+		})
+	})
+}
+
+func TestCachedDetailsAreDeepCopiedPerCaller(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/configuration":
+			_, _ = w.Write([]byte(`{"images":{"secure_base_url":"https://image.tmdb.org/t/p/"}}`))
+		case "/movie/101":
+			_ = json.NewEncoder(w).Encode(MovieDetail{
+				ID:            101,
+				Title:         "Original Movie",
+				OriginCountry: []string{"US"},
+				Genres:        []Genre{{ID: 1, Name: "Drama"}},
+				ExternalIDs:   &ExternalIDs{IMDbID: "tt0000101"},
+				Credits:       &Credits{Cast: []CastMember{{ID: 1, Name: "Actor One"}}},
+				Images:        &ImageSet{Posters: []Image{{FilePath: "/p1.jpg"}}},
+				ReleaseDates: &ReleaseDatesWrapper{Results: []ReleaseDateCountry{{
+					ISO3166_1:    "US",
+					ReleaseDates: []ReleaseDate{{Certification: "PG-13", Type: 3}},
+				}}},
+			})
+		case "/tv/202":
+			_ = json.NewEncoder(w).Encode(TVDetail{
+				ID:            202,
+				Name:          "Original Show",
+				OriginCountry: []string{"GB"},
+				Seasons:       []SeasonSummary{{SeasonNumber: 1, Name: "Season 1"}},
+				Credits:       &Credits{Cast: []CastMember{{ID: 2, Name: "TV Actor"}}},
+			})
+		case "/tv/202/season/1":
+			_ = json.NewEncoder(w).Encode(SeasonDetail{
+				ID:           303,
+				SeasonNumber: 1,
+				Name:         "Season 1",
+				ExternalIDs:  &ExternalIDs{TVDBID: 999},
+				Episodes: []EpisodeDetail{{
+					ID:            1,
+					Name:          "Pilot",
+					EpisodeNumber: 1,
+					Crew:          []CrewMember{{ID: 10, Name: "Director"}},
+					GuestStars:    []CastMember{{ID: 20, Name: "Guest"}},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := newKeyedTestClient(server.URL)
+	p := NewProviderWithClient(client)
+	ctx := context.Background()
+
+	// Movie client cache isolation.
+	m1, err := client.GetMovie(ctx, 101, "en-US")
+	if err != nil {
+		t.Fatalf("GetMovie 1: %v", err)
+	}
+	m1.Title = "Mutated"
+	m1.OriginCountry[0] = "XX"
+	m1.Genres[0].Name = "Mutated"
+	m1.ExternalIDs.IMDbID = "tt9999999"
+	m1.Credits.Cast[0].Name = "Mutated"
+	m1.Images.Posters[0].FilePath = "/mutated.jpg"
+	m1.ReleaseDates.Results[0].ReleaseDates[0].Certification = "NC-17"
+
+	m2, err := client.GetMovie(ctx, 101, "en-US")
+	if err != nil {
+		t.Fatalf("GetMovie 2: %v", err)
+	}
+	if m2.Title != "Original Movie" || m2.OriginCountry[0] != "US" || m2.Genres[0].Name != "Drama" ||
+		m2.ExternalIDs.IMDbID != "tt0000101" || m2.Credits.Cast[0].Name != "Actor One" ||
+		m2.Images.Posters[0].FilePath != "/p1.jpg" || m2.ReleaseDates.Results[0].ReleaseDates[0].Certification != "PG-13" {
+		t.Fatalf("cached MovieDetail was mutated: %+v", m2)
+	}
+
+	// Provider GetMetadata Countries slice isolation.
+	meta1, err := p.GetMetadata(ctx, metadata.MetadataRequest{ContentType: "movie", Language: "en", ProviderIDs: map[string]string{"tmdb": "101"}})
+	if err != nil {
+		t.Fatalf("GetMetadata movie 1: %v", err)
+	}
+	meta1.Countries[0] = "ZZ"
+	meta2, err := p.GetMetadata(ctx, metadata.MetadataRequest{ContentType: "movie", Language: "en", ProviderIDs: map[string]string{"tmdb": "101"}})
+	if err != nil {
+		t.Fatalf("GetMetadata movie 2: %v", err)
+	}
+	if len(meta2.Countries) != 1 || meta2.Countries[0] != "US" {
+		t.Fatalf("GetMetadata Countries mutated to %v, want [US]", meta2.Countries)
+	}
+
+	// TV cache isolation.
+	tv1, err := client.GetTV(ctx, 202, "en-US")
+	if err != nil {
+		t.Fatalf("GetTV 1: %v", err)
+	}
+	tv1.Name = "Mutated"
+	tv1.OriginCountry[0] = "XX"
+	tv1.Seasons[0].Name = "Mutated"
+	tv1.Credits.Cast[0].Name = "Mutated"
+
+	tv2, err := client.GetTV(ctx, 202, "en-US")
+	if err != nil {
+		t.Fatalf("GetTV 2: %v", err)
+	}
+	if tv2.Name != "Original Show" || tv2.OriginCountry[0] != "GB" || tv2.Seasons[0].Name != "Season 1" || tv2.Credits.Cast[0].Name != "TV Actor" {
+		t.Fatalf("cached TVDetail was mutated: %+v", tv2)
+	}
+
+	// Season cache isolation (including nested episode slices).
+	s1, err := client.GetSeason(ctx, 202, 1, "en-US")
+	if err != nil {
+		t.Fatalf("GetSeason 1: %v", err)
+	}
+	s1.Name = "Mutated"
+	s1.ExternalIDs.TVDBID = 123
+	s1.Episodes[0].Name = "Mutated"
+	s1.Episodes[0].Crew[0].Name = "Mutated"
+	s1.Episodes[0].GuestStars[0].Name = "Mutated"
+
+	s2, err := client.GetSeason(ctx, 202, 1, "en-US")
+	if err != nil {
+		t.Fatalf("GetSeason 2: %v", err)
+	}
+	if s2.Name != "Season 1" || s2.ExternalIDs.TVDBID != 999 || s2.Episodes[0].Name != "Pilot" ||
+		s2.Episodes[0].Crew[0].Name != "Director" || s2.Episodes[0].GuestStars[0].Name != "Guest" {
+		t.Fatalf("cached SeasonDetail was mutated: %+v", s2)
+	}
+
+	// Coalesced concurrent callers also receive independent deep copies.
+	client.movieCache.clear()
+	var wg sync.WaitGroup
+	results := make([]*MovieDetail, 4)
+	errs := make([]error, 4)
+	start := make(chan struct{})
+	for i := range results {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			m, err := client.GetMovie(ctx, 101, "en-US")
+			if err == nil {
+				// Mutate concurrently under -race to verify isolation.
+				m.Title = "Caller Mutated"
+				m.OriginCountry[0] = "ZZ"
+			}
+			results[idx] = m
+			errs[idx] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("coalesced GetMovie[%d]: %v", i, err)
+		}
+		if results[i] == nil {
+			t.Fatalf("coalesced GetMovie[%d] = nil", i)
+		}
+	}
+	mAfter, err := client.GetMovie(ctx, 101, "en-US")
+	if err != nil {
+		t.Fatalf("GetMovie after coalesced mutations: %v", err)
+	}
+	if mAfter.Title != "Original Movie" || mAfter.OriginCountry[0] != "US" {
+		t.Fatalf("cached MovieDetail mutated by coalesced caller: %+v", mAfter)
+	}
+}
+
+func TestShortDeadlineDetailMissDoesNotReserveRateSlot(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/movie/1":
+			_ = json.NewEncoder(w).Encode(MovieDetail{ID: 1, Title: "Movie 1"})
+		case "/search/movie":
+			_, _ = w.Write([]byte(`{"page":1,"total_pages":1,"results":[{"id":1,"title":"Movie 1"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := newKeyedTestClient(server.URL)
+	// 2 req/s (500ms per token), burst 1. Consume the single burst token first.
+	client.limiter = rate.NewLimiter(rate.Limit(2), 1)
+	if !client.limiter.Allow() {
+		t.Fatal("expected initial burst token")
+	}
+
+	// Detail miss with a 25ms deadline cannot wait 500ms and must fail
+	// immediately without reserving the 500ms slot.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer shortCancel()
+	start := time.Now()
+	if _, err := client.GetMovie(shortCtx, 1, "en-US"); err == nil {
+		t.Fatal("expected rate deadline error for short-deadline GetMovie")
+	}
+	if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+		t.Fatalf("short-deadline GetMovie took %v, expected immediate rate rejection", elapsed)
+	}
+
+	// A following search with an 800ms deadline (< 2*500ms) must get the 500ms
+	// slot and succeed; it would fail if GetMovie had reserved the 500ms slot.
+	searchCtx, searchCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer searchCancel()
+	results, _, err := client.SearchMovie(searchCtx, "Movie 1", 0, "en-US")
+	if err != nil {
+		t.Fatalf("SearchMovie failed after short-deadline detail miss: %v", err)
+	}
+	if len(results) != 1 || results[0].ID != 1 {
+		t.Fatalf("SearchMovie results = %+v, want movie 1", results)
+	}
+}
+
+func TestSetBaseURLConcurrentWithCanceledDetailFetch(t *testing.T) {
+	t.Parallel()
+
+	block := make(chan struct{})
+	var blockOnce sync.Once
+	unblock := func() { blockOnce.Do(func() { close(block) }) }
+	t.Cleanup(unblock)
+
+	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(MovieDetail{ID: 101, Title: "Server 1"})
+	}))
+	defer server1.Close()
+
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(MovieDetail{ID: 101, Title: "Server 2"})
+	}))
+	defer server2.Close()
+
+	client := newKeyedTestClient(server1.URL)
+	// Repeatedly cancel an inflight GetMovie and immediately switch baseURL to
+	// exercise any race between worker baseURL reads and SetBaseURL writes.
+	for range 20 {
+		client.SetBaseURL(server1.URL)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.GetMovie(ctx, 101, "en-US")
+			done <- err
+		}()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(testWaitTimeout):
+			t.Fatal("timed out waiting for canceled GetMovie")
+		}
+		client.SetBaseURL(server2.URL)
+	}
+	unblock()
+
+	got, err := client.GetMovie(context.Background(), 101, "en-US")
+	if err != nil {
+		t.Fatalf("GetMovie after SetBaseURL: %v", err)
+	}
+	if got.Title != "Server 2" {
+		t.Fatalf("GetMovie Title = %q, want Server 2", got.Title)
+	}
 }
 
 func TestProviderPhasesShareSingleTMDBFetchPerItem(t *testing.T) {
@@ -373,17 +906,35 @@ func TestProviderPhasesShareSingleTMDBFetchPerItem(t *testing.T) {
 	if _, err := p.GetMetadata(ctx, metadata.MetadataRequest{ContentType: "series", Language: "en", ProviderIDs: map[string]string{"tmdb": "1399"}}); err != nil {
 		t.Fatalf("tv GetMetadata: %v", err)
 	}
-	var wg sync.WaitGroup
+	var (
+		wg         sync.WaitGroup
+		images     []metadata.RemoteImage
+		imagesErr  error
+		seasons    []metadata.SeasonResult
+		seasonsErr error
+	)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = p.GetImages(ctx, metadata.ImageRequest{ContentType: "series", Language: "en", ProviderIDs: map[string]string{"tmdb": "1399"}})
+		images, imagesErr = p.GetImages(ctx, metadata.ImageRequest{ContentType: "series", Language: "en", ProviderIDs: map[string]string{"tmdb": "1399"}})
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = p.GetSeasons(ctx, metadata.SeasonsRequest{Language: "en", ProviderIDs: map[string]string{"tmdb": "1399"}})
+		seasons, seasonsErr = p.GetSeasons(ctx, metadata.SeasonsRequest{Language: "en", ProviderIDs: map[string]string{"tmdb": "1399"}})
 	}()
 	wg.Wait()
+	if imagesErr != nil {
+		t.Fatalf("tv GetImages: %v", imagesErr)
+	}
+	if seasonsErr != nil {
+		t.Fatalf("tv GetSeasons: %v", seasonsErr)
+	}
+	if len(images) == 0 || images[0].URL != "/tv.jpg" {
+		t.Fatalf("tv GetImages = %+v, want poster /tv.jpg", images)
+	}
+	if len(seasons) != 1 || seasons[0].SeasonNumber != 1 || seasons[0].Title != "Season 1" {
+		t.Fatalf("tv GetSeasons = %+v, want Season 1", seasons)
+	}
 	if got := tvCalls.Load(); got != 1 {
 		t.Fatalf("tv HTTP calls = %d, want 1 across Search + GetMetadata + GetImages + GetSeasons", got)
 	}
