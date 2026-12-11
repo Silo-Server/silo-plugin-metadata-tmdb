@@ -703,8 +703,12 @@ func (c *Client) GetSeason(ctx context.Context, tvID, seasonNumber int, lang str
 		return func(fetchCtx context.Context, waitDeadline func() (time.Time, bool)) (*SeasonDetail, int, error) {
 			var season struct {
 				SeasonDetail
-				Number  *int  `json:"season_number"`
-				Success *bool `json:"success"`
+				Number   *int  `json:"season_number"`
+				Success  *bool `json:"success"`
+				Episodes []struct {
+					EpisodeDetail
+					Number *int `json:"season_number"`
+				} `json:"episodes"`
 			}
 			size, err := c.doGetWithOptions(fetchCtx, baseURL, waitDeadline, path, &season)
 			if err != nil {
@@ -713,8 +717,19 @@ func (c *Client) GetSeason(ctx context.Context, tvID, seasonNumber int, lang str
 			if (season.Success != nil && !*season.Success) || season.ID <= 0 || season.Number == nil || *season.Number != seasonNumber || season.Episodes == nil {
 				return nil, 0, fmt.Errorf("tmdb: invalid season detail response for %d", seasonNumber)
 			}
-			season.SeasonNumber = *season.Number
-			return &season.SeasonDetail, size, nil
+			detail := season.SeasonDetail
+			detail.SeasonNumber = seasonNumber
+			detail.Episodes = make([]EpisodeDetail, len(season.Episodes))
+			for i, episode := range season.Episodes {
+				// Omitted coordinates inherit the enclosing season. An explicit
+				// zero means specials and must match just like any other season.
+				if episode.Number != nil && *episode.Number != seasonNumber {
+					return nil, 0, fmt.Errorf("tmdb: episode %d belongs to season %d, requested %d", episode.ID, *episode.Number, seasonNumber)
+				}
+				episode.SeasonNumber = seasonNumber
+				detail.Episodes[i] = episode.EpisodeDetail
+			}
+			return &detail, size, nil
 		}
 	})
 	if err != nil {

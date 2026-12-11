@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Silo-Server/silo-plugin-tmdb/metadata"
@@ -134,6 +137,42 @@ func TestSeasonZeroRequiresExplicitCoordinates(t *testing.T) {
 	}
 	if _, err := c.GetSeason(t.Context(), 77, 0, "en"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSeasonRejectsConflictingEpisodeCoordinatesBeforeCaching(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/configuration" {
+			_, _ = w.Write([]byte(`{"images":{"secure_base_url":"https://images.example/"}}`))
+			return
+		}
+		switch calls.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{"id":302,"season_number":2,"episodes":[{"id":5,"episode_number":1,"season_number":1}]}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"id":302,"season_number":2,"episodes":[{"id":5,"episode_number":1,"season_number":0}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"id":302,"season_number":2,"episodes":[{"id":5,"episode_number":1}]}`))
+		}
+	}))
+	defer server.Close()
+	p := NewProviderWithClient(newKeyedTestClient(server.URL))
+	req := metadata.EpisodesRequest{ProviderIDs: map[string]string{"tmdb": "77"}, SeasonNumber: 2}
+	for _, wrong := range []int{1, 0} {
+		if _, err := p.GetEpisodes(t.Context(), req); err == nil {
+			t.Fatalf("accepted an episode from season %d in season 2", wrong)
+		}
+	}
+	for range 2 {
+		episodes, err := p.GetEpisodes(t.Context(), req)
+		if err != nil || len(episodes) != 1 || episodes[0].SeasonNumber != 2 {
+			t.Fatalf("episode without its own season should inherit season 2: %+v, %v", episodes, err)
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("got %d requests, want only the corrected season cached", calls.Load())
 	}
 }
 
@@ -656,6 +695,7 @@ func TestCachedDetailsAreDeepCopiedPerCaller(t *testing.T) {
 				Episodes: []EpisodeDetail{{
 					ID:            1,
 					Name:          "Pilot",
+					SeasonNumber:  1,
 					EpisodeNumber: 1,
 					Crew:          []CrewMember{{ID: 10, Name: "Director"}},
 					GuestStars:    []CastMember{{ID: 20, Name: "Guest"}},
@@ -787,105 +827,79 @@ func TestCachedDetailsAreDeepCopiedPerCaller(t *testing.T) {
 }
 
 func TestShortDeadlineDetailMissDoesNotReserveRateSlot(t *testing.T) {
-	t.Parallel()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/movie/1":
-			_ = json.NewEncoder(w).Encode(MovieDetail{ID: 1, Title: "Movie 1"})
-		case "/search/movie":
-			_, _ = w.Write([]byte(`{"page":1,"total_pages":1,"results":[{"id":1,"title":"Movie 1"}]}`))
-		default:
-			http.NotFound(w, r)
+	synctest.Test(t, func(t *testing.T) {
+		client := newKeyedTestClient("https://example.test")
+		client.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/search/movie" {
+				t.Errorf("unexpected request for %s", req.URL.Path)
+			}
+			body := `{"page":1,"total_pages":1,"results":[{"id":1,"title":"Movie 1"}]}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		client.limiter = rate.NewLimiter(2, 1)
+		if !client.limiter.Allow() {
+			t.Fatal("expected initial burst token")
 		}
-	}))
-	defer server.Close()
 
-	client := newKeyedTestClient(server.URL)
-	// 2 req/s (500ms per token), burst 1. Consume the single burst token first.
-	client.limiter = rate.NewLimiter(rate.Limit(2), 1)
-	if !client.limiter.Allow() {
-		t.Fatal("expected initial burst token")
-	}
+		// Keep the worker alive so caller cancellation cannot release a
+		// reservation after the worker has already taken the next slot.
+		deadline := time.Now().Add(25 * time.Millisecond)
+		err := client.waitRateLimit(t.Context(), func() (time.Time, bool) { return deadline, true })
+		var rejected *waitDeadlineError
+		if !errors.As(err, &rejected) || !rejected.deadline.Equal(deadline) || !time.Now().Before(deadline) {
+			t.Fatalf("expected an immediate rejection at the waiter's deadline, got %v", err)
+		}
+		short, cancel := context.WithDeadline(t.Context(), deadline)
+		defer cancel()
+		if _, err := client.GetMovie(short, 1, "en-US"); err == nil || short.Err() != nil {
+			t.Fatalf("detail miss should reject before caller timeout: err=%v, caller=%v", err, short.Err())
+		}
 
-	// Detail miss with a 25ms deadline cannot wait 500ms and must fail
-	// immediately without reserving the 500ms slot.
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-	defer shortCancel()
-	start := time.Now()
-	if _, err := client.GetMovie(shortCtx, 1, "en-US"); err == nil {
-		t.Fatal("expected rate deadline error for short-deadline GetMovie")
-	}
-	if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
-		t.Fatalf("short-deadline GetMovie took %v, expected immediate rate rejection", elapsed)
-	}
-
-	// A following search with an 800ms deadline (< 2*500ms) must get the 500ms
-	// slot and succeed; it would fail if GetMovie had reserved the 500ms slot.
-	searchCtx, searchCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-	defer searchCancel()
-	results, _, err := client.SearchMovie(searchCtx, "Movie 1", 0, "en-US")
-	if err != nil {
-		t.Fatalf("SearchMovie failed after short-deadline detail miss: %v", err)
-	}
-	if len(results) != 1 || results[0].ID != 1 {
-		t.Fatalf("SearchMovie results = %+v, want movie 1", results)
-	}
+		// Search can use the next slot at 500 ms, but not the one at 1 s.
+		search, cancelSearch := context.WithTimeout(t.Context(), 800*time.Millisecond)
+		defer cancelSearch()
+		results, _, err := client.SearchMovie(search, "Movie 1", 0, "en-US")
+		if err != nil || len(results) != 1 || results[0].ID != 1 {
+			t.Fatalf("search after short deadline: %+v, %v", results, err)
+		}
+	})
 }
 
-func TestSetBaseURLConcurrentWithCanceledDetailFetch(t *testing.T) {
+func TestSetBaseURLDuringDetailFetch(t *testing.T) {
 	t.Parallel()
-
-	block := make(chan struct{})
-	var blockOnce sync.Once
-	unblock := func() { blockOnce.Do(func() { close(block) }) }
-	t.Cleanup(unblock)
-
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-block:
-		case <-r.Context().Done():
-			return
+	started, release := make(chan struct{}), make(chan struct{})
+	client := newKeyedTestClient("https://old.example")
+	client.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "old.example" {
+			close(started)
+			select {
+			case <-release:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(MovieDetail{ID: 101, Title: "Server 1"})
-	}))
-	defer server1.Close()
+		body := `{"id":101,"title":"` + req.URL.Host + `"}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
 
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(MovieDetail{ID: 101, Title: "Server 2"})
-	}))
-	defer server2.Close()
-
-	client := newKeyedTestClient(server1.URL)
-	// Repeatedly cancel an inflight GetMovie and immediately switch baseURL to
-	// exercise any race between worker baseURL reads and SetBaseURL writes.
-	for range 20 {
-		client.SetBaseURL(server1.URL)
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() {
-			_, err := client.GetMovie(ctx, 101, "en-US")
-			done <- err
-		}()
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(testWaitTimeout):
-			t.Fatal("timed out waiting for canceled GetMovie")
-		}
-		client.SetBaseURL(server2.URL)
+	var old *MovieDetail
+	var oldErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		old, oldErr = client.GetMovie(t.Context(), 101, "en-US")
+	}()
+	waitSignal(t, started, "old fetch to reach the transport")
+	client.SetBaseURL("https://new.example")
+	close(release)
+	waitSignal(t, done, "old fetch to finish after the switch")
+	if oldErr != nil || old == nil || old.Title != "old.example" {
+		t.Fatalf("original waiter got %+v, %v", old, oldErr)
 	}
-	unblock()
 
-	got, err := client.GetMovie(context.Background(), 101, "en-US")
-	if err != nil {
-		t.Fatalf("GetMovie after SetBaseURL: %v", err)
-	}
-	if got.Title != "Server 2" {
-		t.Fatalf("GetMovie Title = %q, want Server 2", got.Title)
+	got, err := client.GetMovie(t.Context(), 101, "en-US")
+	if err != nil || got == nil || got.Title != "new.example" {
+		t.Fatalf("old fetch populated the new cache: %+v, %v", got, err)
 	}
 }
 
