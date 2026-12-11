@@ -615,12 +615,18 @@ func (c *Client) GetMovie(ctx context.Context, id int, lang string) (*MovieDetai
 	movie, err := c.movieCache.getOrFetch(ctx, key, func() cacheFetchFunc[*MovieDetail] {
 		baseURL := c.baseURL
 		return func(fetchCtx context.Context, waitDeadline func() (time.Time, bool)) (*MovieDetail, int, error) {
-			var movie MovieDetail
+			var movie struct {
+				MovieDetail
+				Success *bool `json:"success"`
+			}
 			size, err := c.doGetWithOptions(fetchCtx, baseURL, waitDeadline, path, &movie)
 			if err != nil {
 				return nil, 0, err
 			}
-			return &movie, size, nil
+			if (movie.Success != nil && !*movie.Success) || movie.ID <= 0 || movie.ID != id {
+				return nil, 0, fmt.Errorf("tmdb: invalid movie detail response for %d", id)
+			}
+			return &movie.MovieDetail, size, nil
 		}
 	})
 	if err != nil {
@@ -639,12 +645,18 @@ func (c *Client) GetTV(ctx context.Context, id int, lang string) (*TVDetail, err
 	tv, err := c.tvCache.getOrFetch(ctx, key, func() cacheFetchFunc[*TVDetail] {
 		baseURL := c.baseURL
 		return func(fetchCtx context.Context, waitDeadline func() (time.Time, bool)) (*TVDetail, int, error) {
-			var tv TVDetail
+			var tv struct {
+				TVDetail
+				Success *bool `json:"success"`
+			}
 			size, err := c.doGetWithOptions(fetchCtx, baseURL, waitDeadline, path, &tv)
 			if err != nil {
 				return nil, 0, err
 			}
-			return &tv, size, nil
+			if (tv.Success != nil && !*tv.Success) || tv.ID <= 0 || tv.ID != id {
+				return nil, 0, fmt.Errorf("tmdb: invalid series detail response for %d", id)
+			}
+			return &tv.TVDetail, size, nil
 		}
 	})
 	if err != nil {
@@ -683,12 +695,22 @@ func (c *Client) GetSeason(ctx context.Context, tvID, seasonNumber int, lang str
 	season, err := c.seasonCache.getOrFetch(ctx, key, func() cacheFetchFunc[*SeasonDetail] {
 		baseURL := c.baseURL
 		return func(fetchCtx context.Context, waitDeadline func() (time.Time, bool)) (*SeasonDetail, int, error) {
-			var season SeasonDetail
+			var season struct {
+				SeasonDetail
+				Number  *int  `json:"season_number"`
+				Success *bool `json:"success"`
+			}
 			size, err := c.doGetWithOptions(fetchCtx, baseURL, waitDeadline, path, &season)
 			if err != nil {
 				return nil, 0, err
 			}
-			return &season, size, nil
+			if (season.Success != nil && !*season.Success) || (season.ID <= 0 && season.Episodes == nil) || (season.Number != nil && *season.Number != seasonNumber) {
+				return nil, 0, fmt.Errorf("tmdb: invalid season detail response for %d", seasonNumber)
+			}
+			if season.Number != nil {
+				season.SeasonNumber = *season.Number
+			}
+			return &season.SeasonDetail, size, nil
 		}
 	})
 	if err != nil {

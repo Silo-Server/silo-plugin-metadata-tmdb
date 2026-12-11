@@ -93,6 +93,30 @@ func TestNewHTTPClientFromPreservesCustomRoundTripper(t *testing.T) {
 	}
 }
 
+func TestInvalidMovieDetailDoesNotSurviveRecovery(t *testing.T) {
+	t.Parallel()
+	for _, body := range []string{`{}`, `{"id":102}`, `{"success":false,"id":101}`} {
+		t.Run(body, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					_, _ = w.Write([]byte(body))
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":101,"title":"Recovered"}`))
+			}))
+			defer server.Close()
+			client := newKeyedTestClient(server.URL)
+			if _, err := client.GetMovie(t.Context(), 101, "en"); err == nil {
+				t.Fatal("accepted unusable movie detail")
+			}
+			if movie, err := client.GetMovie(t.Context(), 101, "en"); err != nil || movie.Title != "Recovered" {
+				t.Fatalf("retry got %+v, %v", movie, err)
+			}
+		})
+	}
+}
+
 func TestClientCachesMovieTVAndSeasonResponses(t *testing.T) {
 	t.Parallel()
 
