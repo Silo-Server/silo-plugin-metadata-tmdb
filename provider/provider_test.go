@@ -114,6 +114,7 @@ func TestTMDBLocalizedRequestsUseEnglishUSForEnglish(t *testing.T) {
 			expectImageLang: true,
 			response: map[string]any{
 				"id":     42,
+				"title":  "Movie",
 				"images": map[string]any{},
 			},
 			invoke: func(ctx context.Context, p *Provider) error {
@@ -148,6 +149,7 @@ func TestTMDBLocalizedRequestsUseEnglishUSForEnglish(t *testing.T) {
 			expectImageLang: true,
 			response: map[string]any{
 				"id":      77,
+				"name":    "Series",
 				"seasons": []any{},
 			},
 			invoke: func(ctx context.Context, p *Provider) error {
@@ -164,8 +166,9 @@ func TestTMDBLocalizedRequestsUseEnglishUSForEnglish(t *testing.T) {
 			path:            "/tv/77/season/2",
 			expectImageLang: false,
 			response: map[string]any{
-				"id":       2,
-				"episodes": []any{},
+				"id":            2,
+				"season_number": 2,
+				"episodes":      []any{},
 			},
 			invoke: func(ctx context.Context, p *Provider) error {
 				_, err := p.GetEpisodes(ctx, metadata.EpisodesRequest{
@@ -666,7 +669,8 @@ func TestGetImagesReturnsRawPaths(t *testing.T) {
 			})
 		case "/movie/42":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": 42,
+				"id":    42,
+				"title": "Movie",
 				"images": map[string]any{
 					"posters": []map[string]any{
 						{"file_path": "/poster.jpg", "width": 2000, "height": 3000, "vote_average": 8.0},
@@ -738,7 +742,8 @@ func TestGetImagesTreatsNoLanguageCodeAsTextless(t *testing.T) {
 			})
 		case "/movie/42":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": 42,
+				"id":    42,
+				"title": "Movie",
 				"images": map[string]any{
 					"posters": []map[string]any{
 						{"file_path": "/poster-xx.jpg", "iso_639_1": "xx", "vote_average": 8.0},
@@ -812,9 +817,10 @@ func TestGetImagesReturnsExactSeasonGallery(t *testing.T) {
 			})
 		case "/tv/42/season/0":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":          9,
-				"poster_path": "/specials-en.jpg",
-				"episodes":    []any{},
+				"id":            9,
+				"season_number": 0,
+				"poster_path":   "/specials-en.jpg",
+				"episodes":      []any{},
 			})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.String())
@@ -916,7 +922,7 @@ func TestGetImagesFallsBackToEnglishArtwork(t *testing.T) {
 			name:     "movie",
 			path:     "/movie/42",
 			wantLang: "fr,en,null",
-			response: map[string]any{"id": 42, "images": map[string]any{}},
+			response: map[string]any{"id": 42, "title": "Example", "images": map[string]any{}},
 			request: metadata.ImageRequest{
 				ProviderIDs: map[string]string{"tmdb": "42"},
 				ContentType: "movie",
@@ -927,7 +933,7 @@ func TestGetImagesFallsBackToEnglishArtwork(t *testing.T) {
 			name:     "series",
 			path:     "/tv/42",
 			wantLang: "fr,en,null",
-			response: map[string]any{"id": 42, "images": map[string]any{}},
+			response: map[string]any{"id": 42, "name": "Example", "images": map[string]any{}},
 			request: metadata.ImageRequest{
 				ProviderIDs: map[string]string{"tmdb": "42"},
 				ContentType: "series",
@@ -938,7 +944,7 @@ func TestGetImagesFallsBackToEnglishArtwork(t *testing.T) {
 			name:     "regional language",
 			path:     "/movie/42",
 			wantLang: "fr-CA,fr,en,null",
-			response: map[string]any{"id": 42, "images": map[string]any{}},
+			response: map[string]any{"id": 42, "title": "Example", "images": map[string]any{}},
 			request: metadata.ImageRequest{
 				ProviderIDs: map[string]string{"tmdb": "42"},
 				ContentType: "movie",
@@ -972,7 +978,7 @@ func TestGetImagesFallsBackToEnglishArtwork(t *testing.T) {
 						"images": map[string]any{"secure_base_url": serverURL(t, r) + "/images/"},
 					})
 				case "/tv/42/season/3":
-					_ = json.NewEncoder(w).Encode(map[string]any{"id": 9, "episodes": []any{}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 9, "season_number": 3, "episodes": []any{}})
 				case tt.path:
 					if got := r.URL.Query().Get("include_image_language"); got != tt.wantLang {
 						t.Fatalf("include_image_language = %q, want %q", got, tt.wantLang)
@@ -1007,6 +1013,7 @@ func TestGetImagesPrefersTMDBPrimaryPoster(t *testing.T) {
 		case "/movie/42":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":          42,
+				"title":       "Movie",
 				"poster_path": "/poster-primary.jpg",
 				"images": map[string]any{
 					"posters": []map[string]any{
@@ -1084,6 +1091,7 @@ func TestGetImagesPrimaryBoostPreservesTextlessSignal(t *testing.T) {
 		case "/movie/42":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":          42,
+				"title":       "Movie",
 				"poster_path": "/poster-textless.jpg",
 				"images": map[string]any{
 					"posters": []map[string]any{
@@ -1137,6 +1145,7 @@ func TestGetImagesAddsPrimaryPosterWhenImagesMissIt(t *testing.T) {
 		case "/movie/42":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":          42,
+				"title":       "Movie",
 				"poster_path": "/poster-primary.jpg",
 				"images": map[string]any{
 					"posters": []map[string]any{
@@ -1213,7 +1222,8 @@ func TestGetSeasonsReturnsRawPosterPath(t *testing.T) {
 			})
 		case "/tv/77":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": 77,
+				"id":   77,
+				"name": "Series",
 				"seasons": []map[string]any{
 					{"season_number": 2, "poster_path": "/season-two.jpg"},
 				},
@@ -1256,7 +1266,8 @@ func TestGetEpisodesReturnsRawStillPath(t *testing.T) {
 			})
 		case "/tv/77/season/2":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": 2,
+				"id":            2,
+				"season_number": 2,
 				"episodes": []map[string]any{
 					{
 						"id":             9001,
