@@ -31,14 +31,38 @@ const (
 	seasonCacheMaxEntries    = 512
 	seasonCacheMaxBytes      = 16 << 20 // 16 MiB
 	seasonCacheMaxEntryBytes = 2 << 20  // 2 MiB; skip caching giant seasons
-	httpMaxIdleConns         = 128
-	httpMaxIdlePerHost       = 64
+	groupCacheTTL            = 10 * time.Minute
+	groupCacheMaxEntries     = 64
+	// A single group can span every season. Allow one full response within the total budget.
+	groupCacheMaxBytes = maxResponseBody
+	httpMaxIdleConns   = 128
+	httpMaxIdlePerHost = 64
 )
 
 // errResponseTooLarge reports a successful response larger than
 // maxResponseBody. TMDB returns every episode of a season in one response, so
 // a series filed as one long season is the first to reach it.
 var errResponseTooLarge = errors.New("tmdb: response too large")
+
+// httpStatusError is a 4xx answer from TMDB. Message is TMDB's
+// status_message, empty when the body carried none.
+type httpStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *httpStatusError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("tmdb: HTTP %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("tmdb: HTTP %d", e.StatusCode)
+}
+
+// isNotFound reports whether err is TMDB answering 404.
+func isNotFound(err error) bool {
+	var statusErr *httpStatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound
+}
 
 // Client is an HTTP client for the TMDB v3 API.
 type Client struct {
@@ -51,6 +75,7 @@ type Client struct {
 	configMu    sync.Mutex // serialises /configuration fetches
 	movieCache  *responseCache[movieCacheKey, *MovieDetail]
 	tvCache     *responseCache[tvCacheKey, *TVDetail]
+	groupCache  *responseCache[groupCacheKey, *episodeLayout]
 	seasonCache *responseCache[seasonCacheKey, *SeasonDetail]
 }
 
@@ -99,6 +124,7 @@ func NewClient(rateLimit int) *Client {
 	}
 	c.movieCache = newResponseCache[movieCacheKey, *MovieDetail](responseCacheTTL, movieCacheMaxEntries, movieCacheMaxBytes, 0, &c.baseURLMu)
 	c.tvCache = newResponseCache[tvCacheKey, *TVDetail](responseCacheTTL, tvCacheMaxEntries, tvCacheMaxBytes, 0, &c.baseURLMu)
+	c.groupCache = newResponseCache[groupCacheKey, *episodeLayout](groupCacheTTL, groupCacheMaxEntries, groupCacheMaxBytes, 0, &c.baseURLMu)
 	c.seasonCache = newResponseCache[seasonCacheKey, *SeasonDetail](responseCacheTTL, seasonCacheMaxEntries, seasonCacheMaxBytes, seasonCacheMaxEntryBytes, &c.baseURLMu)
 	return c
 }
@@ -111,6 +137,7 @@ func (c *Client) SetBaseURL(url string) {
 	c.movieCache.clear()
 	c.tvCache.clear()
 	c.seasonCache.clear()
+	c.groupCache.clear()
 }
 
 func (c *Client) currentBaseURL() string {
@@ -256,11 +283,12 @@ func (c *Client) doGetWithOptions(
 		if resp.StatusCode >= 400 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 			resp.Body.Close()
+			statusErr := &httpStatusError{StatusCode: resp.StatusCode}
 			var apiErr apiError
-			if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.StatusMessage != "" {
-				return 0, fmt.Errorf("tmdb: HTTP %d: %s", resp.StatusCode, apiErr.StatusMessage)
+			if err := json.Unmarshal(body, &apiErr); err == nil {
+				statusErr.Message = apiErr.StatusMessage
 			}
-			return 0, fmt.Errorf("tmdb: HTTP %d", resp.StatusCode)
+			return 0, statusErr
 		}
 
 		// 2xx — decode response.
@@ -736,4 +764,74 @@ func (c *Client) GetSeason(ctx context.Context, tvID, seasonNumber int, lang str
 		return nil, err
 	}
 	return season.clone(), nil
+}
+
+// GetEpisodeGroups lists the episode groups (alternative episode orders) of a
+// TV series.
+func (c *Client) GetEpisodeGroups(ctx context.Context, tvID int) (*EpisodeGroupList, error) {
+	return c.episodeGroups(ctx, c.currentBaseURL(), nil, tvID)
+}
+
+func (c *Client) episodeGroups(ctx context.Context, base string, deadline func() (time.Time, bool), tvID int) (*EpisodeGroupList, error) {
+	var groups EpisodeGroupList
+	if _, err := c.doGetWithOptions(ctx, base, deadline, fmt.Sprintf("/tv/%d/episode_groups", tvID), &groups); err != nil {
+		return nil, err
+	}
+	if (groups.Success != nil && !*groups.Success) || groups.ID != tvID || groups.Results == nil {
+		return nil, fmt.Errorf("tmdb: invalid episode group list for %d", tvID)
+	}
+	return &groups, nil
+}
+
+type groupCacheKey struct {
+	showID         int
+	ordering, lang string
+}
+
+// Cache a validated layout per show so a rematch always checks ownership again.
+func (c *Client) episodeGroup(ctx context.Context, showID int, ordering, lang string) (*episodeLayout, error) {
+	if showID <= 0 {
+		return nil, fmt.Errorf("tmdb: invalid series ID %d", showID)
+	}
+	key := groupCacheKey{showID, ordering, lang}
+	return c.groupCache.getOrFetch(ctx, key, func() cacheFetchFunc[*episodeLayout] {
+		base := c.baseURL
+		return func(ctx context.Context, deadline func() (time.Time, bool)) (*episodeLayout, int, error) {
+			return c.fetchEpisodeLayout(ctx, base, deadline, key)
+		}
+	})
+}
+
+func (c *Client) fetchEpisodeLayout(ctx context.Context, base string, deadline func() (time.Time, bool), key groupCacheKey) (*episodeLayout, int, error) {
+	showID, ordering := key.showID, key.ordering
+	path := fmt.Sprintf("/tv/episode_group/%s?language=%s", url.PathEscape(ordering), url.QueryEscape(key.lang))
+	var detail EpisodeGroupDetail
+	size, err := c.doGetWithOptions(ctx, base, deadline, path, &detail)
+	if isNotFound(err) {
+		return nil, 0, fmt.Errorf("%w %q", ErrUnknownOrdering, ordering)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	owned, err := detail.validate(showID, ordering)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !owned {
+		// Some groups omit show_id throughout. Confirm those against the show's list.
+		list, err := c.episodeGroups(ctx, base, deadline, showID)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, g := range list.Results {
+			if g.ID == ordering {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return nil, 0, fmt.Errorf("%w %q: not an episode group of this show", ErrUnknownOrdering, ordering)
+		}
+	}
+	return layoutEpisodeGroup(&detail), size, nil
 }

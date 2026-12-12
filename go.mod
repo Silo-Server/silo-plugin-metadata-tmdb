@@ -7,10 +7,12 @@ require (
 	google.golang.org/protobuf v1.36.11
 )
 
-require google.golang.org/grpc v1.83.2 // indirect
+require google.golang.org/grpc v1.83.2
+
+require github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 // indirect
 
 require (
-	github.com/Silo-Server/silo-plugin-sdk v0.15.0
+	github.com/Silo-Server/silo-plugin-sdk v0.37.0
 	github.com/fatih/color v1.13.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/hashicorp/go-hclog v1.6.3 // indirect
