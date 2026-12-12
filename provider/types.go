@@ -509,8 +509,8 @@ type EpisodeGroupEpisode struct {
 	AirDate       string  `json:"air_date"`
 	StillPath     string  `json:"still_path"`
 	Runtime       int     `json:"runtime"`
-	SeasonNumber  *int    `json:"season_number"`
-	EpisodeNumber *int    `json:"episode_number"`
+	SeasonNumber  *int32  `json:"season_number"`
+	EpisodeNumber *int32  `json:"episode_number"`
 	Order         int     `json:"order"`
 	VoteAverage   float64 `json:"vote_average"`
 }

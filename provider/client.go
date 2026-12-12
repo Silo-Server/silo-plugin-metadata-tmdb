@@ -31,8 +31,12 @@ const (
 	seasonCacheMaxEntries    = 512
 	seasonCacheMaxBytes      = 16 << 20 // 16 MiB
 	seasonCacheMaxEntryBytes = 2 << 20  // 2 MiB; skip caching giant seasons
-	httpMaxIdleConns         = 128
-	httpMaxIdlePerHost       = 64
+	groupCacheTTL            = 10 * time.Minute
+	groupCacheMaxEntries     = 64
+	// A single group can span every season. Allow one full response within the total budget.
+	groupCacheMaxBytes = maxResponseBody
+	httpMaxIdleConns   = 128
+	httpMaxIdlePerHost = 64
 )
 
 // errResponseTooLarge reports a successful response larger than
@@ -120,7 +124,7 @@ func NewClient(rateLimit int) *Client {
 	}
 	c.movieCache = newResponseCache[movieCacheKey, *MovieDetail](responseCacheTTL, movieCacheMaxEntries, movieCacheMaxBytes, 0, &c.baseURLMu)
 	c.tvCache = newResponseCache[tvCacheKey, *TVDetail](responseCacheTTL, tvCacheMaxEntries, tvCacheMaxBytes, 0, &c.baseURLMu)
-	c.groupCache = newResponseCache[groupCacheKey, *episodeLayout](10*time.Minute, 64, seasonCacheMaxBytes, seasonCacheMaxEntryBytes, &c.baseURLMu)
+	c.groupCache = newResponseCache[groupCacheKey, *episodeLayout](groupCacheTTL, groupCacheMaxEntries, groupCacheMaxBytes, 0, &c.baseURLMu)
 	c.seasonCache = newResponseCache[seasonCacheKey, *SeasonDetail](responseCacheTTL, seasonCacheMaxEntries, seasonCacheMaxBytes, seasonCacheMaxEntryBytes, &c.baseURLMu)
 	return c
 }

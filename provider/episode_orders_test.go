@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -403,6 +404,7 @@ func TestOrderedSeasonsRejectInvalidDetailAndRetry(t *testing.T) {
 	for name, bad := range map[string]string{
 		"wrong group":    `{"id":"other","groups":[{"episodes":[{"show_id":1399,"id":9,"season_number":1,"episode_number":1}]}]}`,
 		"missing season": `{"id":"dvd","groups":[{"episodes":[{"show_id":1399,"id":9,"episode_number":1}]}]}`,
+		"overflow":       `{"id":"dvd","groups":[{"episodes":[{"show_id":1399,"id":9,"season_number":4294967296,"episode_number":1}]}]}`,
 		"empty response": `{}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -472,5 +474,26 @@ func TestConcurrentSeasonReadsShareEpisodeGroup(t *testing.T) {
 	readers.Wait()
 	if got := fixture.groupFetches.Load(); got != 1 {
 		t.Errorf("fetched one order %d times", got)
+	}
+}
+
+func TestLargeEpisodeGroupSharedAcrossSeasons(t *testing.T) {
+	// The group covers a whole show and can exceed the single season budget.
+	body := strings.Replace(dvdEpisodeGroupFixture, "Third aired.", strings.Repeat("x", seasonCacheMaxEntryBytes), 1)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	p := newTMDBTestProvider(server.URL)
+	for _, season := range []int{1, 2} {
+		_, err := p.GetEpisodes(t.Context(), metadata.EpisodesRequest{ProviderIDs: map[string]string{"tmdb": "1399"}, Ordering: "5b11ba820e0a265847002c6e", SeasonNumber: season})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("fetched the whole show %d times", got)
 	}
 }

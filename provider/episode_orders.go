@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
 	"time"
 
 	"github.com/Silo-Server/silo-plugin-tmdb/metadata"
@@ -221,8 +220,8 @@ func (p *Provider) getOrderedEpisodes(ctx context.Context, showID int, req metad
 			Runtime:              ep.Runtime,
 			AirDate:              ep.AirDate,
 			StillPath:            ep.StillPath,
-			DefaultSeasonNumber:  intPtr(*ep.SeasonNumber),
-			DefaultEpisodeNumber: intPtr(*ep.EpisodeNumber),
+			DefaultSeasonNumber:  intPtr(int(*ep.SeasonNumber)),
+			DefaultEpisodeNumber: intPtr(int(*ep.EpisodeNumber)),
 		}
 		if layout.absolute && season.FirstAbsolute > 0 {
 			result.AbsoluteNumber = intPtr(season.FirstAbsolute + i)
