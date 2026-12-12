@@ -71,6 +71,7 @@ type Client struct {
 	configMu    sync.Mutex // serialises /configuration fetches
 	movieCache  *responseCache[movieCacheKey, *MovieDetail]
 	tvCache     *responseCache[tvCacheKey, *TVDetail]
+	groupCache  *responseCache[groupCacheKey, *episodeLayout]
 	seasonCache *responseCache[seasonCacheKey, *SeasonDetail]
 }
 
@@ -119,6 +120,7 @@ func NewClient(rateLimit int) *Client {
 	}
 	c.movieCache = newResponseCache[movieCacheKey, *MovieDetail](responseCacheTTL, movieCacheMaxEntries, movieCacheMaxBytes, 0, &c.baseURLMu)
 	c.tvCache = newResponseCache[tvCacheKey, *TVDetail](responseCacheTTL, tvCacheMaxEntries, tvCacheMaxBytes, 0, &c.baseURLMu)
+	c.groupCache = newResponseCache[groupCacheKey, *episodeLayout](10*time.Minute, 64, seasonCacheMaxBytes, seasonCacheMaxEntryBytes, &c.baseURLMu)
 	c.seasonCache = newResponseCache[seasonCacheKey, *SeasonDetail](responseCacheTTL, seasonCacheMaxEntries, seasonCacheMaxBytes, seasonCacheMaxEntryBytes, &c.baseURLMu)
 	return c
 }
@@ -131,6 +133,7 @@ func (c *Client) SetBaseURL(url string) {
 	c.movieCache.clear()
 	c.tvCache.clear()
 	c.seasonCache.clear()
+	c.groupCache.clear()
 }
 
 func (c *Client) currentBaseURL() string {
@@ -762,19 +765,66 @@ func (c *Client) GetSeason(ctx context.Context, tvID, seasonNumber int, lang str
 // GetEpisodeGroups lists the episode groups (alternative episode orders) of a
 // TV series.
 func (c *Client) GetEpisodeGroups(ctx context.Context, tvID int) (*EpisodeGroupList, error) {
+	return c.episodeGroups(ctx, c.currentBaseURL(), nil, tvID)
+}
+
+func (c *Client) episodeGroups(ctx context.Context, base string, deadline func() (time.Time, bool), tvID int) (*EpisodeGroupList, error) {
 	var groups EpisodeGroupList
-	if err := c.doGet(ctx, fmt.Sprintf("/tv/%d/episode_groups", tvID), &groups); err != nil {
+	if _, err := c.doGetWithOptions(ctx, base, deadline, fmt.Sprintf("/tv/%d/episode_groups", tvID), &groups); err != nil {
 		return nil, err
+	}
+	if (groups.Success != nil && !*groups.Success) || groups.ID != tvID || groups.Results == nil {
+		return nil, fmt.Errorf("tmdb: invalid episode group list for %d", tvID)
 	}
 	return &groups, nil
 }
 
-// GetEpisodeGroup fetches one episode group with all its groups and episodes.
-func (c *Client) GetEpisodeGroup(ctx context.Context, groupID, lang string) (*EpisodeGroupDetail, error) {
-	path := fmt.Sprintf("/tv/episode_group/%s?language=%s", url.PathEscape(groupID), url.QueryEscape(lang))
-	var group EpisodeGroupDetail
-	if err := c.doGet(ctx, path, &group); err != nil {
-		return nil, err
+type groupCacheKey struct {
+	showID         int
+	ordering, lang string
+}
+
+// Cache a validated layout per show so a rematch always checks ownership again.
+func (c *Client) episodeGroup(ctx context.Context, showID int, ordering, lang string) (*episodeLayout, error) {
+	key := groupCacheKey{showID, ordering, lang}
+	return c.groupCache.getOrFetch(ctx, key, func() cacheFetchFunc[*episodeLayout] {
+		base := c.baseURL
+		return func(ctx context.Context, deadline func() (time.Time, bool)) (*episodeLayout, int, error) {
+			return c.fetchEpisodeLayout(ctx, base, deadline, key)
+		}
+	})
+}
+
+func (c *Client) fetchEpisodeLayout(ctx context.Context, base string, deadline func() (time.Time, bool), key groupCacheKey) (*episodeLayout, int, error) {
+	showID, ordering := key.showID, key.ordering
+	path := fmt.Sprintf("/tv/episode_group/%s?language=%s", url.PathEscape(ordering), url.QueryEscape(key.lang))
+	var detail EpisodeGroupDetail
+	size, err := c.doGetWithOptions(ctx, base, deadline, path, &detail)
+	if isNotFound(err) {
+		return nil, 0, fmt.Errorf("%w %q", ErrUnknownOrdering, ordering)
 	}
-	return &group, nil
+	if err != nil {
+		return nil, 0, err
+	}
+	owned, err := detail.validate(showID, ordering)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !owned {
+		// Some groups omit show_id throughout. Confirm those against the show's list.
+		list, err := c.episodeGroups(ctx, base, deadline, showID)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, g := range list.Results {
+			if g.ID == ordering {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return nil, 0, fmt.Errorf("%w %q: not an episode group of this show", ErrUnknownOrdering, ordering)
+		}
+	}
+	return layoutEpisodeGroup(&detail), size, nil
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -395,5 +396,81 @@ func TestEpisodeOrderingEmptyOrDefaultServesTMDBSeasons(t *testing.T) {
 	}
 	if got := fixture.groupFetches.Load(); got != 0 {
 		t.Fatalf("episode group fetched %d times, want 0", got)
+	}
+}
+
+func TestOrderedSeasonsRejectInvalidDetailAndRetry(t *testing.T) {
+	for name, bad := range map[string]string{
+		"wrong group":    `{"id":"other","groups":[{"episodes":[{"show_id":1399,"id":9,"season_number":1,"episode_number":1}]}]}`,
+		"missing season": `{"id":"dvd","groups":[{"episodes":[{"show_id":1399,"id":9,"episode_number":1}]}]}`,
+		"empty response": `{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/configuration":
+					_, _ = w.Write([]byte(`{"images":{"secure_base_url":"https://image.example/"}}`))
+				case "/tv/1399/episode_groups":
+					_, _ = w.Write([]byte(`{"id":1399,"results":[{"id":"dvd"}]}`))
+				case "/tv/episode_group/dvd":
+					if calls.Add(1) == 1 {
+						_, _ = w.Write([]byte(bad))
+						return
+					}
+					_, _ = w.Write([]byte(`{"id":"dvd","groups":[{"episodes":[{"show_id":1399,"id":9,"season_number":0,"episode_number":1}]}]}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			p := newTMDBTestProvider(server.URL)
+			req := metadata.SeasonsRequest{ProviderIDs: map[string]string{"tmdb": "1399"}, Ordering: "dvd"}
+			if seasons, err := p.GetSeasons(t.Context(), req); err == nil || errors.Is(err, ErrUnknownOrdering) {
+				t.Errorf("invalid detail returned seasons %v, error %v", seasons, err)
+			}
+			if seasons, err := p.GetSeasons(t.Context(), req); err != nil || len(seasons) != 1 || seasons[0].SeasonNumber != 0 || calls.Load() != 2 {
+				t.Fatalf("retry got %v, %v after %d fetches", seasons, err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestOrderedEpisodesDoNotRequireImageConfiguration(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/tv/episode_group/5b11ba820e0a265847002c6e" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(dvdEpisodeGroupFixture))
+	}))
+	defer server.Close()
+	p := newTMDBTestProvider(server.URL)
+	episodes, err := p.GetEpisodes(t.Context(), metadata.EpisodesRequest{ProviderIDs: map[string]string{"tmdb": "1399"}, Ordering: "5b11ba820e0a265847002c6e", SeasonNumber: 1})
+	if err != nil || len(episodes) != 2 {
+		t.Fatalf("ordered episodes = %v, %v", episodes, err)
+	}
+}
+
+func TestConcurrentSeasonReadsShareEpisodeGroup(t *testing.T) {
+	p, fixture := newEpisodeOrdersFixture(t)
+	var readers sync.WaitGroup
+	start := make(chan struct{})
+	for i := range 12 {
+		readers.Go(func() {
+			<-start
+			season := 1 + i%2
+			episodes, err := p.GetEpisodes(t.Context(), metadata.EpisodesRequest{ProviderIDs: map[string]string{"tmdb": "1399"}, Ordering: "5b11ba820e0a265847002c6e", SeasonNumber: season})
+			if err != nil || len(episodes) != 2 || episodes[0].SeasonNumber != season || episodes[0].DefaultSeasonNumber == nil || *episodes[0].DefaultSeasonNumber != season {
+				t.Errorf("season %d: got %v, %v", season, episodes, err)
+				return
+			}
+			*episodes[0].DefaultSeasonNumber = -1
+		})
+	}
+	close(start)
+	readers.Wait()
+	if got := fixture.groupFetches.Load(); got != 1 {
+		t.Errorf("fetched one order %d times", got)
 	}
 }

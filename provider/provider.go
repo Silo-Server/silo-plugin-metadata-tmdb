@@ -129,8 +129,7 @@ const maxCast = 20
 // Provider implements SearchProvider, MetadataProvider, ImageProvider,
 // and EpisodeProvider for the TMDB v3 API.
 type Provider struct {
-	client        *Client
-	episodeGroups *episodeGroupCache
+	client *Client
 }
 
 // NewProvider creates a TMDB provider using the built-in project API key.
@@ -140,7 +139,7 @@ func NewProvider() *Provider {
 
 // NewProviderWithClient creates a TMDB provider with a pre-configured client.
 func NewProviderWithClient(c *Client) *Provider {
-	return &Provider{client: c, episodeGroups: newEpisodeGroupCache()}
+	return &Provider{client: c}
 }
 
 func (p *Provider) Slug() string       { return "tmdb" }
@@ -743,9 +742,6 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 	if tmdbID == "" {
 		return nil, nil
 	}
-	if err := p.client.loadConfiguration(ctx); err != nil {
-		return nil, fmt.Errorf("tmdb: load config: %w", err)
-	}
 	id, err := strconv.Atoi(tmdbID)
 	if err != nil {
 		return nil, fmt.Errorf("tmdb: invalid TMDB ID: %w", err)
@@ -754,6 +750,9 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 		return p.getOrderedSeasons(ctx, id, req)
 	}
 
+	if err := p.client.loadConfiguration(ctx); err != nil {
+		return nil, fmt.Errorf("tmdb: load config: %w", err)
+	}
 	lang := tmdbLanguage(req.Language)
 	tv, err := p.client.GetTV(ctx, id, lang)
 	if err != nil {
@@ -778,9 +777,6 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 	if tmdbID == "" {
 		return nil, nil
 	}
-	if err := p.client.loadConfiguration(ctx); err != nil {
-		return nil, fmt.Errorf("tmdb: load config: %w", err)
-	}
 	id, err := strconv.Atoi(tmdbID)
 	if err != nil {
 		return nil, fmt.Errorf("tmdb: invalid TMDB ID: %w", err)
@@ -789,6 +785,9 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 		return p.getOrderedEpisodes(ctx, id, req)
 	}
 
+	if err := p.client.loadConfiguration(ctx); err != nil {
+		return nil, fmt.Errorf("tmdb: load config: %w", err)
+	}
 	lang := tmdbLanguage(req.Language)
 	season, err := p.client.GetSeason(ctx, id, req.SeasonNumber, lang)
 	if err != nil {

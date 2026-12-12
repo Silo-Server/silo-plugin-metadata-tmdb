@@ -463,6 +463,7 @@ type apiError struct {
 
 // EpisodeGroupList is the result of /tv/{id}/episode_groups.
 type EpisodeGroupList struct {
+	Success *bool                 `json:"success"`
 	ID      int                   `json:"id"`
 	Results []EpisodeGroupSummary `json:"results"`
 }
@@ -480,10 +481,11 @@ type EpisodeGroupSummary struct {
 // EpisodeGroupDetail is the result of /tv/episode_group/{id}: one episode
 // order of a series, split into groups that act as its seasons.
 type EpisodeGroupDetail struct {
-	ID     string         `json:"id"`
-	Name   string         `json:"name"`
-	Type   int            `json:"type"`
-	Groups []EpisodeGroup `json:"groups"`
+	Success *bool          `json:"success"`
+	ID      string         `json:"id"`
+	Name    string         `json:"name"`
+	Type    int            `json:"type"`
+	Groups  []EpisodeGroup `json:"groups"`
 }
 
 // EpisodeGroup is one season-like group of an episode group. Order is TMDB's
@@ -507,8 +509,8 @@ type EpisodeGroupEpisode struct {
 	AirDate       string  `json:"air_date"`
 	StillPath     string  `json:"still_path"`
 	Runtime       int     `json:"runtime"`
-	SeasonNumber  int     `json:"season_number"`
-	EpisodeNumber int     `json:"episode_number"`
+	SeasonNumber  *int    `json:"season_number"`
+	EpisodeNumber *int    `json:"episode_number"`
 	Order         int     `json:"order"`
 	VoteAverage   float64 `json:"vote_average"`
 }

@@ -664,7 +664,7 @@ func TestMetadataServerEpisodeOrders(t *testing.T) {
 		case "/tv/1399":
 			_, _ = w.Write([]byte(`{"id": 1399, "name": "Example Show", "seasons": [{"season_number": 1, "episode_count": 2}]}`))
 		case "/tv/1399/episode_groups":
-			_, _ = w.Write([]byte(`{"results": [{"id": "abs1", "name": "Absolute Order", "type": 2, "group_count": 1, "episode_count": 2}]}`))
+			_, _ = w.Write([]byte(`{"id": 1399, "results": [{"id": "abs1", "name": "Absolute Order", "type": 2, "group_count": 1, "episode_count": 2}]}`))
 		case "/tv/episode_group/abs1":
 			_, _ = w.Write([]byte(`{"id": "abs1", "type": 2, "groups": [{"id": "g1", "name": "Disc 1", "order": 0, "episodes": [
 				{"id": 1002, "name": "Two", "season_number": 1, "episode_number": 2, "order": 0},

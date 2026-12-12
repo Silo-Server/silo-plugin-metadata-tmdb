@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
+
 	"time"
 
 	"github.com/Silo-Server/silo-plugin-tmdb/metadata"
@@ -45,9 +45,8 @@ func episodeGroupKind(groupType int) string {
 }
 
 // ListEpisodeOrders returns TMDB's default season layout followed by every
-// episode group of the series. The default order's counts cover every season
-// GetSeasons serves, Specials included, the way TMDB's group_count counts a
-// group's Specials group.
+// episode group of the series. The default counts exclude Specials. TMDB's
+// group totals can include Specials because summaries don't identify them.
 func (p *Provider) ListEpisodeOrders(ctx context.Context, req metadata.EpisodeOrdersRequest) ([]metadata.EpisodeOrder, error) {
 	tmdbID := req.ProviderIDs["tmdb"]
 	if tmdbID == "" {
@@ -117,6 +116,13 @@ type orderedSeason struct {
 	FirstAbsolute int
 }
 
+// episodeLayout is immutable once the client publishes it to waiting callers.
+type episodeLayout struct {
+	seasons  []orderedSeason
+	byNumber map[int]int
+	absolute bool
+}
+
 // layoutEpisodeGroup numbers the groups of an episode group as seasons. The
 // same rules serve GetSeasons and GetEpisodes, so both agree on the numbers:
 //
@@ -131,8 +137,8 @@ type orderedSeason struct {
 //     response order, and numbered 1..N.
 //   - Absolute numbers count episodes through the numbered seasons in that
 //     order, starting at 1 and skipping season 0.
-func layoutEpisodeGroup(detail *EpisodeGroupDetail) []orderedSeason {
-	groups := append([]EpisodeGroup(nil), detail.Groups...)
+func layoutEpisodeGroup(detail *EpisodeGroupDetail) *episodeLayout {
+	groups := detail.Groups
 	sort.SliceStable(groups, func(i, j int) bool { return groups[i].Order < groups[j].Order })
 
 	seasons := make([]orderedSeason, 0, len(groups))
@@ -140,7 +146,7 @@ func layoutEpisodeGroup(detail *EpisodeGroupDetail) []orderedSeason {
 	nextSeason := 1
 	absolute := 0
 	for _, group := range groups {
-		episodes := append([]EpisodeGroupEpisode(nil), group.Episodes...)
+		episodes := group.Episodes
 		sort.SliceStable(episodes, func(i, j int) bool { return episodes[i].Order < episodes[j].Order })
 		season := orderedSeason{Name: group.Name, Episodes: episodes}
 		if !specialsTaken && isSpecialsGroup(group.Name, episodes) {
@@ -153,7 +159,11 @@ func layoutEpisodeGroup(detail *EpisodeGroupDetail) []orderedSeason {
 		}
 		seasons = append(seasons, season)
 	}
-	return seasons
+	index := make(map[int]int, len(seasons))
+	for i, season := range seasons {
+		index[season.Number] = i
+	}
+	return &episodeLayout{seasons: seasons, byNumber: index, absolute: episodeGroupKind(detail.Type) == "absolute"}
 }
 
 func isSpecialsGroup(name string, episodes []EpisodeGroupEpisode) bool {
@@ -164,83 +174,21 @@ func isSpecialsGroup(name string, episodes []EpisodeGroupEpisode) bool {
 		return false
 	}
 	for _, episode := range episodes {
-		if episode.SeasonNumber != 0 {
+		if *episode.SeasonNumber != 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// episodeGroup returns the episode group behind ordering, from the cache when
-// it was fetched recently. GetSeasons and then GetEpisodes for each season all
-// read the same group, so the cache saves one TMDB request per season. A
-// group of another show (an order saved before the series was rematched) is
-// not an ordering of the series showID.
-func (p *Provider) episodeGroup(ctx context.Context, showID int, ordering, lang string) (*EpisodeGroupDetail, error) {
-	key := ordering + "|" + lang
-	detail := p.episodeGroups.get(key)
-	if detail == nil {
-		fetched, err := p.client.GetEpisodeGroup(ctx, ordering, lang)
-		if err != nil {
-			if isNotFound(err) {
-				return nil, fmt.Errorf("%w %q", ErrUnknownOrdering, ordering)
-			}
-			return nil, err
-		}
-		p.episodeGroups.put(key, fetched)
-		detail = fetched
-	}
-	owned := false
-	for _, group := range detail.Groups {
-		for _, episode := range group.Episodes {
-			if episode.ShowID != 0 && episode.ShowID != showID {
-				return nil, fmt.Errorf("%w %q: it belongs to another show", ErrUnknownOrdering, ordering)
-			}
-			owned = owned || episode.ShowID == showID
-		}
-	}
-	if !owned {
-		// No episode names its show: the show's own list of groups decides.
-		listed, err := p.showListsEpisodeGroup(ctx, showID, ordering)
-		if err != nil {
-			return nil, err
-		}
-		if !listed {
-			return nil, fmt.Errorf("%w %q: not an episode group of this show", ErrUnknownOrdering, ordering)
-		}
-	}
-	return detail, nil
-}
-
-// showListsEpisodeGroup reports whether showID's episode groups include
-// ordering. A confirmation is cached with the group, so the seasons of one
-// order ask TMDB once.
-func (p *Provider) showListsEpisodeGroup(ctx context.Context, showID int, ordering string) (bool, error) {
-	key := fmt.Sprintf("owner|%s|%d", ordering, showID)
-	if p.episodeGroups.get(key) != nil {
-		return true, nil
-	}
-	groups, err := p.client.GetEpisodeGroups(ctx, showID)
-	if err != nil {
-		return false, err
-	}
-	for _, group := range groups.Results {
-		if group.ID == ordering {
-			p.episodeGroups.put(key, &EpisodeGroupDetail{ID: ordering})
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func (p *Provider) getOrderedSeasons(ctx context.Context, showID int, req metadata.SeasonsRequest) ([]metadata.SeasonResult, error) {
-	detail, err := p.episodeGroup(ctx, showID, strings.TrimSpace(req.Ordering), tmdbLanguage(req.Language))
+	layout, err := p.client.episodeGroup(ctx, showID, strings.TrimSpace(req.Ordering), tmdbLanguage(req.Language))
 	if err != nil {
 		return nil, err
 	}
-	layout := layoutEpisodeGroup(detail)
-	seasons := make([]metadata.SeasonResult, 0, len(layout))
-	for _, season := range layout {
+
+	seasons := make([]metadata.SeasonResult, 0, len(layout.seasons))
+	for _, season := range layout.seasons {
 		// Groups carry no artwork or overview; the host fills those in.
 		seasons = append(seasons, metadata.SeasonResult{
 			SeasonNumber: season.Number,
@@ -252,41 +200,39 @@ func (p *Provider) getOrderedSeasons(ctx context.Context, showID int, req metada
 }
 
 func (p *Provider) getOrderedEpisodes(ctx context.Context, showID int, req metadata.EpisodesRequest) ([]metadata.EpisodeResult, error) {
-	detail, err := p.episodeGroup(ctx, showID, strings.TrimSpace(req.Ordering), tmdbLanguage(req.Language))
+	layout, err := p.client.episodeGroup(ctx, showID, strings.TrimSpace(req.Ordering), tmdbLanguage(req.Language))
 	if err != nil {
 		return nil, err
 	}
-	absoluteOrder := episodeGroupKind(detail.Type) == "absolute"
-	for _, season := range layoutEpisodeGroup(detail) {
-		if season.Number != req.SeasonNumber {
-			continue
-		}
-		episodes := make([]metadata.EpisodeResult, 0, len(season.Episodes))
-		for i, ep := range season.Episodes {
-			result := metadata.EpisodeResult{
-				// The TMDB episode id is the same in every order.
-				ProviderIDs:          map[string]string{"tmdb": strconv.Itoa(ep.ID)},
-				SeasonNumber:         season.Number,
-				EpisodeNumber:        i + 1,
-				Title:                ep.Name,
-				Overview:             ep.Overview,
-				Runtime:              ep.Runtime,
-				AirDate:              ep.AirDate,
-				StillPath:            ep.StillPath,
-				DefaultSeasonNumber:  intPtr(ep.SeasonNumber),
-				DefaultEpisodeNumber: intPtr(ep.EpisodeNumber),
-			}
-			if absoluteOrder && season.FirstAbsolute > 0 {
-				result.AbsoluteNumber = intPtr(season.FirstAbsolute + i)
-			}
-			if ep.VoteAverage > 0 {
-				result.Ratings.TMDB = ep.VoteAverage
-			}
-			episodes = append(episodes, result)
-		}
-		return episodes, nil
+	idx, ok := layout.byNumber[req.SeasonNumber]
+	if !ok {
+		return nil, nil
 	}
-	return nil, nil
+	season := layout.seasons[idx]
+	episodes := make([]metadata.EpisodeResult, 0, len(season.Episodes))
+	for i, ep := range season.Episodes {
+		result := metadata.EpisodeResult{
+			// The TMDB episode id is the same in every order.
+			ProviderIDs:          map[string]string{"tmdb": strconv.Itoa(ep.ID)},
+			SeasonNumber:         season.Number,
+			EpisodeNumber:        i + 1,
+			Title:                ep.Name,
+			Overview:             ep.Overview,
+			Runtime:              ep.Runtime,
+			AirDate:              ep.AirDate,
+			StillPath:            ep.StillPath,
+			DefaultSeasonNumber:  intPtr(*ep.SeasonNumber),
+			DefaultEpisodeNumber: intPtr(*ep.EpisodeNumber),
+		}
+		if layout.absolute && season.FirstAbsolute > 0 {
+			result.AbsoluteNumber = intPtr(season.FirstAbsolute + i)
+		}
+		if ep.VoteAverage > 0 {
+			result.Ratings.TMDB = ep.VoteAverage
+		}
+		episodes = append(episodes, result)
+	}
+	return episodes, nil
 }
 
 // earliestAirDate is the earliest valid YYYY-MM-DD air date of episodes;
@@ -307,62 +253,26 @@ func earliestAirDate(episodes []EpisodeGroupEpisode) string {
 
 func intPtr(value int) *int { return &value }
 
-const (
-	episodeGroupCacheTTL     = 10 * time.Minute
-	episodeGroupCacheEntries = 64
-)
-
-// episodeGroupCache keeps recently fetched episode groups for a few minutes.
-// It is bounded, and a stale entry is refetched, so edits on TMDB show up
-// after the TTL.
-type episodeGroupCache struct {
-	mu      sync.Mutex
-	entries map[string]episodeGroupCacheEntry
-	now     func() time.Time
-}
-
-type episodeGroupCacheEntry struct {
-	detail  *EpisodeGroupDetail
-	fetched time.Time
-}
-
-func newEpisodeGroupCache() *episodeGroupCache {
-	return &episodeGroupCache{entries: make(map[string]episodeGroupCacheEntry), now: time.Now}
-}
-
-func (c *episodeGroupCache) get(key string) *EpisodeGroupDetail {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.entries[key]
-	if !ok {
-		return nil
+// validate reports whether an episode identifies the requested show. Missing
+// coordinates must not turn into an explicit season zero (Specials).
+func (d *EpisodeGroupDetail) validate(showID int, ordering string) (bool, error) {
+	if (d.Success != nil && !*d.Success) || d.ID != ordering || d.Groups == nil {
+		return false, fmt.Errorf("tmdb: invalid episode group response for %q", ordering)
 	}
-	if c.now().Sub(entry.fetched) >= episodeGroupCacheTTL {
-		delete(c.entries, key)
-		return nil
-	}
-	return entry.detail
-}
-
-func (c *episodeGroupCache) put(key string, detail *EpisodeGroupDetail) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.now()
-	if len(c.entries) >= episodeGroupCacheEntries {
-		oldestKey := ""
-		var oldest time.Time
-		for k, entry := range c.entries {
-			if now.Sub(entry.fetched) >= episodeGroupCacheTTL {
-				delete(c.entries, k)
-				continue
-			}
-			if oldestKey == "" || entry.fetched.Before(oldest) {
-				oldestKey, oldest = k, entry.fetched
-			}
+	owned := false
+	for _, group := range d.Groups {
+		if group.Episodes == nil {
+			return false, fmt.Errorf("tmdb: missing episodes in group %q", group.ID)
 		}
-		if len(c.entries) >= episodeGroupCacheEntries {
-			delete(c.entries, oldestKey)
+		for _, ep := range group.Episodes {
+			if ep.ShowID != 0 && ep.ShowID != showID {
+				return false, fmt.Errorf("%w %q: it belongs to another show", ErrUnknownOrdering, ordering)
+			}
+			if ep.ID <= 0 || ep.SeasonNumber == nil || *ep.SeasonNumber < 0 || ep.EpisodeNumber == nil || *ep.EpisodeNumber <= 0 {
+				return false, fmt.Errorf("tmdb: invalid episode in group %q", group.ID)
+			}
+			owned = owned || ep.ShowID == showID
 		}
 	}
-	c.entries[key] = episodeGroupCacheEntry{detail: detail, fetched: now}
+	return owned, nil
 }
