@@ -56,6 +56,9 @@ func (p *Provider) ListEpisodeOrders(ctx context.Context, req metadata.EpisodeOr
 		return nil, fmt.Errorf("tmdb: invalid TMDB ID: %w", err)
 	}
 
+	if id <= 0 {
+		return nil, fmt.Errorf("tmdb: invalid series ID %d", id)
+	}
 	tv, err := p.client.GetTV(ctx, id, tmdbLanguage(req.Language))
 	if err != nil {
 		return nil, err

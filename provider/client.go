@@ -790,6 +790,9 @@ type groupCacheKey struct {
 
 // Cache a validated layout per show so a rematch always checks ownership again.
 func (c *Client) episodeGroup(ctx context.Context, showID int, ordering, lang string) (*episodeLayout, error) {
+	if showID <= 0 {
+		return nil, fmt.Errorf("tmdb: invalid series ID %d", showID)
+	}
 	key := groupCacheKey{showID, ordering, lang}
 	return c.groupCache.getOrFetch(ctx, key, func() cacheFetchFunc[*episodeLayout] {
 		base := c.baseURL

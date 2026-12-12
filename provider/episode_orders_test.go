@@ -497,3 +497,15 @@ func TestLargeEpisodeGroupSharedAcrossSeasons(t *testing.T) {
 		t.Fatalf("fetched the whole show %d times", got)
 	}
 }
+
+func TestEpisodeGroupMissingShowIDCannotMatchZero(t *testing.T) {
+	p, fixture := newEpisodeOrdersFixture(t)
+	ids := map[string]string{"tmdb": "0"}
+	const order = "5e0b6c0a9f0e19001352a9c4"
+	if _, err := p.GetEpisodes(t.Context(), metadata.EpisodesRequest{ProviderIDs: ids, Ordering: order, SeasonNumber: 1}); err == nil {
+		t.Fatal("accepted an episode group with no show IDs for series zero")
+	}
+	if fixture.groupFetches.Load() != 0 {
+		t.Fatal("fetched a group for an invalid series")
+	}
+}
