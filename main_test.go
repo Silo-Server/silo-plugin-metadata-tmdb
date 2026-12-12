@@ -578,6 +578,7 @@ func TestMetadataServer_SendsTMDBVotesForMoviesAndSeriesOnly(t *testing.T) {
 			})
 		case "/tv/1399/season/1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 70, "season_number": 1,
 				"episodes": []map[string]any{{
 					"id":             63056,
 					"season_number":  1,
