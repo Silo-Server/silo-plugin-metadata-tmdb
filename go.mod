@@ -1,6 +1,8 @@
 module github.com/Silo-Server/silo-plugin-tmdb
 
-go 1.26.12
+go 1.26.0
+
+toolchain go1.26.12
 
 require (
 	golang.org/x/time v0.16.0
