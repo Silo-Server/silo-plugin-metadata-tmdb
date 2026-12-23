@@ -82,6 +82,34 @@ func titleAliases(localized, original, originalLanguage string) []metadata.Title
 	}}
 }
 
+// localizedTitles lists TMDB's title in each language and region it has one
+// for. TMDB leaves the title empty where the original one is used, so an empty
+// one in the original language is the original title.
+func localizedTitles(translations *TitleTranslations, original, originalLanguage string) []metadata.LocalizedTitle {
+	if translations == nil {
+		return nil
+	}
+	var titles []metadata.LocalizedTitle
+	for _, translation := range translations.Translations {
+		title := strings.TrimSpace(translation.Data.Title)
+		if title == "" {
+			title = strings.TrimSpace(translation.Data.Name)
+		}
+		language := strings.TrimSpace(translation.ISO639_1)
+		if title == "" && strings.EqualFold(language, strings.TrimSpace(originalLanguage)) {
+			title = strings.TrimSpace(original)
+		}
+		if title == "" || language == "" {
+			continue
+		}
+		if region := strings.TrimSpace(translation.ISO3166_1); region != "" {
+			language += "-" + region
+		}
+		titles = append(titles, metadata.LocalizedTitle{Title: title, Language: language})
+	}
+	return titles
+}
+
 func detailTitleAliases(localized, original, originalLanguage string, alternatives *MovieAlternativeTitles) []metadata.TitleAlias {
 	aliases := titleAliases(localized, original, originalLanguage)
 	if alternatives != nil {
@@ -507,6 +535,7 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 		OriginalLanguage:     metadata.NormalizeOriginalLanguage(movie.OriginalLanguage),
 		TitleAliases:         detailTitleAliases(movie.Title, movie.OriginalTitle, movie.OriginalLanguage, movie.AlternativeTitles),
 		TitleAliasesComplete: true,
+		LocalizedTitles:      localizedTitles(movie.Translations, movie.OriginalTitle, movie.OriginalLanguage),
 		TitleLanguage:        titleLanguage(lang, movie.OriginalLanguage, movie.Title, movie.OriginalTitle),
 		TitleIsFallback:      titleFallback(lang, movie.OriginalLanguage, movie.Title, movie.OriginalTitle),
 		Overview:             movie.Overview,
@@ -572,6 +601,7 @@ func (p *Provider) getTVMetadata(ctx context.Context, id int, lang string) (*met
 		OriginalLanguage:     metadata.NormalizeOriginalLanguage(tv.OriginalLanguage),
 		TitleAliases:         detailTVTitleAliases(tv.Name, tv.OriginalName, tv.OriginalLanguage, tv.AlternativeTitles),
 		TitleAliasesComplete: true,
+		LocalizedTitles:      localizedTitles(tv.Translations, tv.OriginalName, tv.OriginalLanguage),
 		TitleLanguage:        titleLanguage(lang, tv.OriginalLanguage, tv.Name, tv.OriginalName),
 		TitleIsFallback:      titleFallback(lang, tv.OriginalLanguage, tv.Name, tv.OriginalName),
 		Overview:             tv.Overview,

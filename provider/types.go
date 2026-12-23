@@ -114,6 +114,7 @@ type MovieDetail struct {
 	Keywords            *MovieKeywords          `json:"keywords"`
 	ReleaseDates        *ReleaseDatesWrapper    `json:"release_dates"`
 	AlternativeTitles   *MovieAlternativeTitles `json:"alternative_titles"`
+	Translations        *TitleTranslations      `json:"translations"`
 	Videos              *VideosWrapper          `json:"videos"`
 }
 
@@ -154,6 +155,7 @@ type TVDetail struct {
 	Keywords            *TVKeywords            `json:"keywords"`
 	ContentRatings      *ContentRatingsWrapper `json:"content_ratings"`
 	AlternativeTitles   *TVAlternativeTitles   `json:"alternative_titles"`
+	Translations        *TitleTranslations     `json:"translations"`
 	Videos              *VideosWrapper         `json:"videos"`
 }
 
@@ -168,6 +170,23 @@ type MovieAlternativeTitles struct {
 
 type TVAlternativeTitles struct {
 	Results []AlternativeTitle `json:"results"`
+}
+
+// TitleTranslations holds the titles from append_to_response=translations. The
+// overviews and taglines that come with them are not decoded.
+type TitleTranslations struct {
+	Translations []TitleTranslation `json:"translations"`
+}
+
+// TitleTranslation is one language and region's title. TMDB sends movie titles
+// as title and series titles as name, and leaves both empty when it has none.
+type TitleTranslation struct {
+	ISO3166_1 string `json:"iso_3166_1"`
+	ISO639_1  string `json:"iso_639_1"`
+	Data      struct {
+		Title string `json:"title"`
+		Name  string `json:"name"`
+	} `json:"data"`
 }
 
 // ---------------------------------------------------------------------------

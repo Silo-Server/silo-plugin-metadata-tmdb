@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -486,6 +487,12 @@ func TestGetMetadataReturnsAlternativeTitlesAndMarksNativeFallback(t *testing.T)
 				"credits": map[string]any{"cast": []any{}, "crew": []any{}}, "external_ids": map[string]any{},
 				"images": map[string]any{}, "content_ratings": map[string]any{"results": []any{}},
 				"alternative_titles": map[string]any{"results": []map[string]any{{"title": "10 Tokyo Warriors"}}},
+				"translations": map[string]any{"translations": []map[string]any{
+					{"iso_3166_1": "FR", "iso_639_1": "fr", "data": map[string]any{"name": "Les Dix"}},
+					{"iso_3166_1": "CA", "iso_639_1": "fr", "data": map[string]any{"name": "Les Dix"}},
+					{"iso_3166_1": "JP", "iso_639_1": "ja", "data": map[string]any{"name": ""}},
+					{"iso_3166_1": "DE", "iso_639_1": "de", "data": map[string]any{"name": ""}},
+				}},
 			})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.String())
@@ -511,6 +518,15 @@ func TestGetMetadataReturnsAlternativeTitlesAndMarksNativeFallback(t *testing.T)
 	}
 	if !found {
 		t.Fatalf("aliases = %#v, want unknown-language alternative title", result.TitleAliases)
+	}
+	// Each region keeps its own entry even when the title repeats. An empty one
+	// is the original title in the original language, and nothing in another.
+	var localized []string
+	for _, title := range result.LocalizedTitles {
+		localized = append(localized, title.Language+"="+title.Title)
+	}
+	if want := []string{"fr-FR=Les Dix", "fr-CA=Les Dix", "ja-JP=倒凶十将伝"}; !slices.Equal(localized, want) {
+		t.Fatalf("localized titles = %q, want %q", localized, want)
 	}
 }
 
