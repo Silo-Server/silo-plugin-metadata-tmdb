@@ -14,7 +14,7 @@ require google.golang.org/grpc v1.86.0
 require github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 
 require (
-	github.com/Silo-Server/silo-plugin-sdk v0.43.0
+	github.com/Silo-Server/silo-plugin-sdk v0.44.0
 	github.com/fatih/color v1.19.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/hashicorp/go-hclog v1.6.3 // indirect
