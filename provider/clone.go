@@ -103,6 +103,15 @@ func cloneTVAlternativeTitles(at *TVAlternativeTitles) *TVAlternativeTitles {
 	}
 }
 
+func cloneTitleTranslations(tt *TitleTranslations) *TitleTranslations {
+	if tt == nil {
+		return nil
+	}
+	return &TitleTranslations{
+		Translations: slices.Clone(tt.Translations),
+	}
+}
+
 func (m *MovieDetail) clone() *MovieDetail {
 	if m == nil {
 		return nil
@@ -120,6 +129,7 @@ func (m *MovieDetail) clone() *MovieDetail {
 	cp.Keywords = cloneMovieKeywords(m.Keywords)
 	cp.ReleaseDates = cloneReleaseDates(m.ReleaseDates)
 	cp.AlternativeTitles = cloneMovieAlternativeTitles(m.AlternativeTitles)
+	cp.Translations = cloneTitleTranslations(m.Translations)
 	cp.Videos = cloneVideos(m.Videos)
 	return &cp
 }
@@ -143,6 +153,7 @@ func (t *TVDetail) clone() *TVDetail {
 	cp.Keywords = cloneTVKeywords(t.Keywords)
 	cp.ContentRatings = cloneContentRatings(t.ContentRatings)
 	cp.AlternativeTitles = cloneTVAlternativeTitles(t.AlternativeTitles)
+	cp.Translations = cloneTitleTranslations(t.Translations)
 	cp.Videos = cloneVideos(t.Videos)
 	return &cp
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -276,7 +277,7 @@ func TestMetadataServerGetMetadata_IncludesReleaseDate(t *testing.T) {
 	}
 }
 
-func TestMetadataServerGetMetadata_IncludesVideos(t *testing.T) {
+func TestMetadataServerGetMetadata_IncludesVideosAndLocalizedTitles(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
@@ -290,7 +291,11 @@ func TestMetadataServerGetMetadata_IncludesVideos(t *testing.T) {
 		case "/movie/123":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":    123,
-				"title": "Example Movie",
+				"title": "Example Movie", "original_title": "Exemple", "original_language": "fr",
+				"translations": map[string]any{"translations": []map[string]any{
+					{"iso_3166_1": "DE", "iso_639_1": "de", "data": map[string]any{"title": "Beispielfilm"}},
+					{"iso_3166_1": "FR", "iso_639_1": "fr", "data": map[string]any{"title": ""}},
+				}},
 				"videos": map[string]any{
 					"results": []map[string]any{
 						{
@@ -346,6 +351,12 @@ func TestMetadataServerGetMetadata_IncludesVideos(t *testing.T) {
 	}
 	if !proto.Equal(videos[0], want) {
 		t.Fatalf("videos[0] = %+v, want %+v", videos[0], want)
+	}
+
+	titles := resp.GetItem().GetLocalizedTitles()
+	wantTitles := []*pluginv1.LocalizedTitle{{Title: "Beispielfilm", Language: "de-DE"}, {Title: "Exemple", Language: "fr-FR"}}
+	if !slices.EqualFunc(titles, wantTitles, func(a, b *pluginv1.LocalizedTitle) bool { return proto.Equal(a, b) }) {
+		t.Fatalf("localized titles = %v, want %v", titles, wantTitles)
 	}
 }
 

@@ -631,14 +631,15 @@ func (c *Client) FindByExternalID(ctx context.Context, externalID, source string
 }
 
 // GetMovie fetches full movie details with credits, external IDs, images,
-// keywords, release dates, and videos appended in a single API call.
+// keywords, release dates, title translations, and videos appended in a single
+// API call.
 // The lang parameter is an ISO 639-1 code (e.g. "en", "ja") passed as
 // ?language= to get localized metadata. Images and videos fall back to
 // English and language-less entries because TMDB only returns those matching
 // the request language by default.
 func (c *Client) GetMovie(ctx context.Context, id int, lang string) (*MovieDetail, error) {
 	key := movieCacheKey{id: id, lang: lang}
-	path := fmt.Sprintf("/movie/%d?append_to_response=credits,external_ids,images,keywords,release_dates,alternative_titles,videos&language=%s&include_image_language=%s&include_video_language=%s,en,null",
+	path := fmt.Sprintf("/movie/%d?append_to_response=credits,external_ids,images,keywords,release_dates,alternative_titles,translations,videos&language=%s&include_image_language=%s&include_video_language=%s,en,null",
 		id, url.QueryEscape(lang), url.QueryEscape(tmdbImageLanguages(lang)), url.QueryEscape(lang))
 	movie, err := c.movieCache.getOrFetch(ctx, key, func() cacheFetchFunc[*MovieDetail] {
 		baseURL := c.baseURL
@@ -667,11 +668,11 @@ func (c *Client) GetMovie(ctx context.Context, id int, lang string) (*MovieDetai
 }
 
 // GetTV fetches full TV show details with credits, external IDs, images,
-// keywords, content ratings, and videos appended. Images use the same
-// language fallback as GetMovie.
+// keywords, content ratings, title translations, and videos appended. Images
+// use the same language fallback as GetMovie.
 func (c *Client) GetTV(ctx context.Context, id int, lang string) (*TVDetail, error) {
 	key := tvCacheKey{id: id, lang: lang}
-	path := fmt.Sprintf("/tv/%d?append_to_response=credits,external_ids,images,keywords,content_ratings,alternative_titles,videos&language=%s&include_image_language=%s&include_video_language=%s,en,null",
+	path := fmt.Sprintf("/tv/%d?append_to_response=credits,external_ids,images,keywords,content_ratings,alternative_titles,translations,videos&language=%s&include_image_language=%s&include_video_language=%s,en,null",
 		id, url.QueryEscape(lang), url.QueryEscape(tmdbImageLanguages(lang)), url.QueryEscape(lang))
 	tv, err := c.tvCache.getOrFetch(ctx, key, func() cacheFetchFunc[*TVDetail] {
 		baseURL := c.baseURL
