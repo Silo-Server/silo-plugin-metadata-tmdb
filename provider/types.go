@@ -172,20 +172,21 @@ type TVAlternativeTitles struct {
 	Results []AlternativeTitle `json:"results"`
 }
 
-// TitleTranslations holds the titles from append_to_response=translations. The
-// overviews and taglines that come with them are not decoded.
+// TitleTranslations holds the text from append_to_response=translations.
 type TitleTranslations struct {
 	Translations []TitleTranslation `json:"translations"`
 }
 
-// TitleTranslation is one language and region's title. TMDB sends movie titles
+// TitleTranslation is one language and region's text. TMDB sends movie titles
 // as title and series titles as name, and leaves both empty when it has none.
 type TitleTranslation struct {
 	ISO3166_1 string `json:"iso_3166_1"`
 	ISO639_1  string `json:"iso_639_1"`
 	Data      struct {
-		Title string `json:"title"`
-		Name  string `json:"name"`
+		Title    string `json:"title"`
+		Name     string `json:"name"`
+		Overview string `json:"overview"`
+		Tagline  string `json:"tagline"`
 	} `json:"data"`
 }
 

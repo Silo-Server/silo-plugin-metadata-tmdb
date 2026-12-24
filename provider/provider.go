@@ -102,12 +102,35 @@ func localizedTitles(translations *TitleTranslations, original, originalLanguage
 		if title == "" || language == "" {
 			continue
 		}
-		if region := strings.TrimSpace(translation.ISO3166_1); region != "" {
-			language += "-" + region
-		}
-		titles = append(titles, metadata.LocalizedTitle{Title: title, Language: language})
+		titles = append(titles, metadata.LocalizedTitle{Title: title, Language: translation.languageTag()})
 	}
 	return titles
+}
+
+// localizedDescriptions lists TMDB's overview and tagline in each language and
+// region it has either for.
+func localizedDescriptions(translations *TitleTranslations) []metadata.LocalizedDescription {
+	if translations == nil {
+		return nil
+	}
+	var descriptions []metadata.LocalizedDescription
+	for _, translation := range translations.Translations {
+		overview, tagline := strings.TrimSpace(translation.Data.Overview), strings.TrimSpace(translation.Data.Tagline)
+		if language := translation.languageTag(); language != "" && (overview != "" || tagline != "") {
+			descriptions = append(descriptions, metadata.LocalizedDescription{Overview: overview, Tagline: tagline, Language: language})
+		}
+	}
+	return descriptions
+}
+
+// languageTag is the translation's language, with its region when TMDB names
+// one, and empty without a language.
+func (t TitleTranslation) languageTag() string {
+	language := strings.TrimSpace(t.ISO639_1)
+	if region := strings.TrimSpace(t.ISO3166_1); language != "" && region != "" {
+		language += "-" + region
+	}
+	return language
 }
 
 func detailTitleAliases(localized, original, originalLanguage string, alternatives *MovieAlternativeTitles) []metadata.TitleAlias {
@@ -529,24 +552,25 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 	}
 
 	result := &metadata.MetadataResult{
-		HasMetadata:          true,
-		Title:                movie.Title,
-		OriginalTitle:        movie.OriginalTitle,
-		OriginalLanguage:     metadata.NormalizeOriginalLanguage(movie.OriginalLanguage),
-		TitleAliases:         detailTitleAliases(movie.Title, movie.OriginalTitle, movie.OriginalLanguage, movie.AlternativeTitles),
-		TitleAliasesComplete: true,
-		LocalizedTitles:      localizedTitles(movie.Translations, movie.OriginalTitle, movie.OriginalLanguage),
-		TitleLanguage:        titleLanguage(lang, movie.OriginalLanguage, movie.Title, movie.OriginalTitle),
-		TitleIsFallback:      titleFallback(lang, movie.OriginalLanguage, movie.Title, movie.OriginalTitle),
-		Overview:             movie.Overview,
-		Tagline:              movie.Tagline,
-		Runtime:              movie.Runtime,
-		Year:                 extractYear(movie.ReleaseDate),
-		ReleaseDate:          movie.ReleaseDate,
-		ContentRating:        movieContentRating(movie.ReleaseDates),
-		DigitalReleaseDate:   earliestRelease(movie.ReleaseDates, releaseTypeDigital),
-		PhysicalReleaseDate:  earliestRelease(movie.ReleaseDates, releaseTypePhysical),
-		ProviderIDs:          map[string]string{"tmdb": strconv.Itoa(movie.ID)},
+		HasMetadata:           true,
+		Title:                 movie.Title,
+		OriginalTitle:         movie.OriginalTitle,
+		OriginalLanguage:      metadata.NormalizeOriginalLanguage(movie.OriginalLanguage),
+		TitleAliases:          detailTitleAliases(movie.Title, movie.OriginalTitle, movie.OriginalLanguage, movie.AlternativeTitles),
+		TitleAliasesComplete:  true,
+		LocalizedTitles:       localizedTitles(movie.Translations, movie.OriginalTitle, movie.OriginalLanguage),
+		LocalizedDescriptions: localizedDescriptions(movie.Translations),
+		TitleLanguage:         titleLanguage(lang, movie.OriginalLanguage, movie.Title, movie.OriginalTitle),
+		TitleIsFallback:       titleFallback(lang, movie.OriginalLanguage, movie.Title, movie.OriginalTitle),
+		Overview:              movie.Overview,
+		Tagline:               movie.Tagline,
+		Runtime:               movie.Runtime,
+		Year:                  extractYear(movie.ReleaseDate),
+		ReleaseDate:           movie.ReleaseDate,
+		ContentRating:         movieContentRating(movie.ReleaseDates),
+		DigitalReleaseDate:    earliestRelease(movie.ReleaseDates, releaseTypeDigital),
+		PhysicalReleaseDate:   earliestRelease(movie.ReleaseDates, releaseTypePhysical),
+		ProviderIDs:           map[string]string{"tmdb": strconv.Itoa(movie.ID)},
 	}
 
 	if movie.ExternalIDs != nil {
@@ -595,24 +619,25 @@ func (p *Provider) getTVMetadata(ctx context.Context, id int, lang string) (*met
 	}
 
 	result := &metadata.MetadataResult{
-		HasMetadata:          true,
-		Title:                tv.Name,
-		OriginalTitle:        tv.OriginalName,
-		OriginalLanguage:     metadata.NormalizeOriginalLanguage(tv.OriginalLanguage),
-		TitleAliases:         detailTVTitleAliases(tv.Name, tv.OriginalName, tv.OriginalLanguage, tv.AlternativeTitles),
-		TitleAliasesComplete: true,
-		LocalizedTitles:      localizedTitles(tv.Translations, tv.OriginalName, tv.OriginalLanguage),
-		TitleLanguage:        titleLanguage(lang, tv.OriginalLanguage, tv.Name, tv.OriginalName),
-		TitleIsFallback:      titleFallback(lang, tv.OriginalLanguage, tv.Name, tv.OriginalName),
-		Overview:             tv.Overview,
-		Tagline:              tv.Tagline,
-		Year:                 extractYear(tv.FirstAirDate),
-		ContentRating:        tvContentRating(tv.ContentRatings),
-		SeasonCount:          tv.NumberOfSeasons,
-		FirstAirDate:         tv.FirstAirDate,
-		LastAirDate:          tv.LastAirDate,
-		ShowStatus:           tv.Status,
-		ProviderIDs:          map[string]string{"tmdb": strconv.Itoa(tv.ID)},
+		HasMetadata:           true,
+		Title:                 tv.Name,
+		OriginalTitle:         tv.OriginalName,
+		OriginalLanguage:      metadata.NormalizeOriginalLanguage(tv.OriginalLanguage),
+		TitleAliases:          detailTVTitleAliases(tv.Name, tv.OriginalName, tv.OriginalLanguage, tv.AlternativeTitles),
+		TitleAliasesComplete:  true,
+		LocalizedTitles:       localizedTitles(tv.Translations, tv.OriginalName, tv.OriginalLanguage),
+		LocalizedDescriptions: localizedDescriptions(tv.Translations),
+		TitleLanguage:         titleLanguage(lang, tv.OriginalLanguage, tv.Name, tv.OriginalName),
+		TitleIsFallback:       titleFallback(lang, tv.OriginalLanguage, tv.Name, tv.OriginalName),
+		Overview:              tv.Overview,
+		Tagline:               tv.Tagline,
+		Year:                  extractYear(tv.FirstAirDate),
+		ContentRating:         tvContentRating(tv.ContentRatings),
+		SeasonCount:           tv.NumberOfSeasons,
+		FirstAirDate:          tv.FirstAirDate,
+		LastAirDate:           tv.LastAirDate,
+		ShowStatus:            tv.Status,
+		ProviderIDs:           map[string]string{"tmdb": strconv.Itoa(tv.ID)},
 	}
 
 	if tv.ExternalIDs != nil {
